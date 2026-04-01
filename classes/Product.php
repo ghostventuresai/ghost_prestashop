@@ -1,34 +1,15 @@
 <?php
 
 /**
- * Copyright since 2007 PrestaShop SA and Contributors
- * PrestaShop is an International Registered Trademark & Property of PrestaShop SA
- *
- * NOTICE OF LICENSE
- *
- * This source file is subject to the Open Software License (OSL 3.0)
- * that is bundled with this package in the file LICENSE.md.
- * It is also available through the world-wide-web at this URL:
- * https://opensource.org/licenses/OSL-3.0
- * If you did not receive a copy of the license and are unable to
- * obtain it through the world-wide-web, please send an email
- * to license@prestashop.com so we can send you a copy immediately.
- *
- * DISCLAIMER
- *
- * Do not edit or add to this file if you wish to upgrade PrestaShop to newer
- * versions in the future. If you wish to customize PrestaShop for your
- * needs please refer to https://devdocs.prestashop.com/ for more information.
- *
- * @author    PrestaShop SA and Contributors <contact@prestashop.com>
- * @copyright Since 2007 PrestaShop SA and Contributors
- * @license   https://opensource.org/licenses/OSL-3.0 Open Software License (OSL 3.0)
+ * For the full copyright and license information, please view the
+ * docs/licenses/LICENSE.txt file that was distributed with this source code.
  */
 
 use PrestaShop\Decimal\DecimalNumber;
 use PrestaShop\PrestaShop\Core\Domain\Product\Pack\ValueObject\PackStockType;
 use PrestaShop\PrestaShop\Core\Domain\Product\ProductSettings;
 use PrestaShop\PrestaShop\Core\Domain\Product\Stock\ValueObject\OutOfStockType;
+use PrestaShop\PrestaShop\Core\Domain\Product\ValueObject\DeliveryTimeNoteType;
 use PrestaShop\PrestaShop\Core\Domain\Product\ValueObject\Gtin;
 use PrestaShop\PrestaShop\Core\Domain\Product\ValueObject\Isbn;
 use PrestaShop\PrestaShop\Core\Domain\Product\ValueObject\ProductType;
@@ -345,7 +326,7 @@ class ProductCore extends ObjectModel
      *
      * @var int
      */
-    public $additional_delivery_times = 1;
+    public $additional_delivery_times = DeliveryTimeNoteType::TYPE_DEFAULT;
 
     /**
      * Delivery in-stock information.
@@ -509,7 +490,7 @@ class ProductCore extends ObjectModel
             'available_for_order' => ['type' => self::TYPE_BOOL, 'shop' => true, 'validate' => 'isBool'],
             'available_date' => ['type' => self::TYPE_DATE, 'shop' => true, 'validate' => 'isDateFormat'],
             'show_condition' => ['type' => self::TYPE_BOOL, 'shop' => true, 'validate' => 'isBool'],
-            'condition' => ['type' => self::TYPE_STRING, 'shop' => true, 'validate' => 'isGenericName', 'values' => ['new', 'used', 'refurbished'], 'default' => 'new'],
+            'condition' => ['type' => self::TYPE_STRING, 'shop' => true, 'validate' => 'isGenericName', 'values' => ['new', 'used', 'refurbished', 'open_box', 'damaged', 'new_with_defects'], 'default' => 'new'],
             'show_price' => ['type' => self::TYPE_BOOL, 'shop' => true, 'validate' => 'isBool'],
             'indexed' => ['type' => self::TYPE_BOOL, 'shop' => true, 'validate' => 'isBool'],
             'visibility' => ['type' => self::TYPE_STRING, 'shop' => true, 'validate' => 'isProductVisibility', 'values' => ['both', 'catalog', 'search', 'none'], 'default' => 'both'],
@@ -3423,22 +3404,47 @@ class ProductCore extends ObjectModel
             }
         }
 
+        /*
+         * Instantiate currency - either by using the one in the context or by getting the default currency
+         */
         $id_currency = Validate::isLoadedObject($context->currency) ? (int) $context->currency->id : Currency::getDefaultCurrencyId();
 
+        /*
+         * Now, we need to retrieve address information. We need it to precisely calculate the price,
+         * without it, we cannot resolve proper tax, special prices to be used etc.
+         *
+         * First, if no address ID has been provided, we try to get it from the cart in the context.
+         */
         if (!$id_address && Validate::isLoadedObject($cur_cart)) {
             $id_address = $cur_cart->{Configuration::get('PS_TAX_ADDRESS_TYPE')};
         }
 
-        // retrieve address informations
+        /*
+         * Now, we either have the address ID or still null - which is not a problem.
+         *
+         * Address::initialize will take care of everything and just return an address with required data.
+         * We either get a filled Address object if we had an ID.
+         * Or, we get a blank Address object with a country, sometimes even state and postcode. Depends on
+         * geolocation enabled or if we already assigned some country to the context. See the method insides
+         * to see the logic.
+         */
         $address = Address::initialize($id_address, true);
+
+        // Now, we extract other required data from the address
         $id_country = (int) $address->id_country;
         $id_state = (int) $address->id_state;
         $zipcode = $address->postcode;
 
+        // Check if tax has been enabled in configuration, if not, it will be always false
         if (!Configuration::get('PS_TAX')) {
             $usetax = false;
         }
 
+        /*
+         * If the customer has a valid VAT number, we calculate the price without tax.
+         * @TODO - This is historic and should be totally refactored for multiple reasons.
+         * No validation, only one address considered, dependence on configuration from legacy module.
+         */
         if (
             $usetax != false
             && !empty($address->vat_number)
@@ -3448,6 +3454,7 @@ class ProductCore extends ObjectModel
             $usetax = false;
         }
 
+        // If no customer ID has been provided, we try to get it from the context, if set
         if (null === $id_customer && Validate::isLoadedObject($context->customer)) {
             $id_customer = $context->customer->id;
         }
@@ -5436,8 +5443,14 @@ class ProductCore extends ObjectModel
             return array_merge($row, self::$productPropertiesCache[$cache_key]);
         }
 
+        /*
+         * Now, to get proper prices, we need to calculate them for a specific quantity, because
+         * there can be quantity discount. The variable to use is different for different contexts.
+         * If a specific quantity_wanted is set, we use it. Usually a product page.
+         * If cart_quantity is defined, we use it. Usually cart context.
+         * Otherwise, we use minimal_quantity, if nothing was passed - on listings.
+         */
         if (isset($row['quantity_wanted'])) {
-            // 'quantity_wanted' may very well be zero even if set
             $quantityToUseForPriceCalculations = max((int) $row['minimal_quantity'], (int) $row['quantity_wanted']);
         } elseif (isset($row['cart_quantity'])) {
             $quantityToUseForPriceCalculations = max((int) $row['minimal_quantity'], (int) $row['cart_quantity']);
@@ -6556,6 +6569,11 @@ class ProductCore extends ObjectModel
      */
     public function getTaxesRate(?Address $address = null)
     {
+        /*
+         * If no address is provided, we let Address::initialize instantiate one blank
+         * for us with the all default/fallback data we can get. We get a blank Address
+         * object with a country, sometimes even state and postcode.
+         */
         if (!$address || !$address->id_country) {
             $address = Address::initialize();
         }
