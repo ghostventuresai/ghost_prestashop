@@ -90,6 +90,14 @@ class UrlSchemaType extends TranslatorAwareType
                 'help' => $this->getKeywords('cms_category_rule'),
                 'multistore_configuration_key' => 'PS_ROUTE_cms_category_rule',
             ])
+            ->add('attachment_rule', TextType::class, [
+                'label' => $this->trans(
+                    'Route to attachments',
+                    'Admin.Shopparameters.Feature'
+                ),
+                'help' => $this->getKeywords('attachment_rule'),
+                'multistore_configuration_key' => 'PS_ROUTE_attachment_rule',
+            ])
             ->add('module', TextType::class, [
                 'label' => $this->trans(
                     'Route to modules',
