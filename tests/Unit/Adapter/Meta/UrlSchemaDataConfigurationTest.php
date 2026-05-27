@@ -133,31 +133,31 @@ class UrlSchemaDataConfigurationTest extends AbstractConfigurationTestCase
                 [
                     ['PS_ROUTE_product_rule', null, $shopConstraint, [
                         1 => '{category:/}{id}{-:id_product_attribute}-{rewrite}{-:ean13}{id}.html',
-                        2 => '{category:/}{id}{-:id_product_attribute}-{rewrite}{-:ean13}{id}.html']
-                    ],
+                        2 => '{category:/}{id}{-:id_product_attribute}-{rewrite}{-:ean13}{id}.html',
+                    ]],
                     ['PS_ROUTE_category_rule', null, $shopConstraint, [
                         1 => '{id}-{rewrite}{id}',
-                        2 => '{id}-{rewrite}{id}'
+                        2 => '{id}-{rewrite}{id}',
                     ]],
                     ['PS_ROUTE_supplier_rule', null, $shopConstraint, [
                         1 => 'supplier/{id}-{rewrite}{id}',
-                        2 => 'supplier/{id}-{rewrite}{id}'
+                        2 => 'supplier/{id}-{rewrite}{id}',
                     ]],
                     ['PS_ROUTE_manufacturer_rule', null, $shopConstraint, [
                         1 => 'brand/{id}-{rewrite}{id}',
-                        2 => 'brand/{id}-{rewrite}{id}'
+                        2 => 'brand/{id}-{rewrite}{id}',
                     ]],
                     ['PS_ROUTE_cms_rule', null, $shopConstraint, [
                         1 => 'content/{id}-{rewrite}{id}',
-                        2 => 'content/{id}-{rewrite}{id}'
+                        2 => 'content/{id}-{rewrite}{id}',
                     ]],
                     ['PS_ROUTE_cms_category_rule', null, $shopConstraint, [
                         1 => 'content/category/{id}-{rewrite}{id}',
-                        2 => 'content/category/{id}-{rewrite}{id}'
+                        2 => 'content/category/{id}-{rewrite}{id}',
                     ]],
                     ['PS_ROUTE_module', null, $shopConstraint, [
                         1 => 'module/{module}{/:controller}{id}',
-                        2 => 'module/{module}{/:controller}{id}'
+                        2 => 'module/{module}{/:controller}{id}',
                     ]],
                 ]
             );

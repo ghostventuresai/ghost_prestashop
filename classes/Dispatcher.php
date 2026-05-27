@@ -690,7 +690,7 @@ class DispatcherCore
                             $routeDefinition['controller'],
                             $routeDefinition['keywords'],
                             isset($routeDefinition['params']) ? $routeDefinition['params'] : []
-                        );;
+                        );
                     }
                 }
             }
