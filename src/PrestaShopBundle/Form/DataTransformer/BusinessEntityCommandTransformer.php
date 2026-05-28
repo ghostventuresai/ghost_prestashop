@@ -69,13 +69,13 @@ class BusinessEntityCommandTransformer implements DataTransformerInterface
                 $value['general_information']['legal_name'],
                 $value['general_information']['external_ref'],
                 $value['general_information']['delivery_authorized'],
-                $value['general_information']['status']
+                $value['general_information']['status'],
+                (int) $value['shop_id'],
+                (int) $value['general_information']['customer_group_id'],
             ),
             'billing_address' => $billingAddresses,
             'shipping_address' => $shippingAddresses,
             'billingAddressAsShippingAddress' => (bool) $value['billingAddressAsShippingAddress'],
-            'shop_id' => isset($value['shop_id']) ? (int) $value['shop_id'] : null,
-            'customer_group_id' => isset($value['customer_group_id']) ? (int) $value['customer_group_id'] : null,
         ];
     }
 }

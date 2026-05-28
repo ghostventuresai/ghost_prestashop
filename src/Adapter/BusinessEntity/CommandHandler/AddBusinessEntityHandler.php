@@ -79,7 +79,8 @@ final class AddBusinessEntityHandler implements AddBusinessEntityHandlerInterfac
         $this->logger->info(
             'Business entity created successfully',
             [
-                'id' => $businessEntityId,
+                'object_type' => 'BusinessEntity',
+                'object_id' => $businessEntityId,
             ]
         );
 
