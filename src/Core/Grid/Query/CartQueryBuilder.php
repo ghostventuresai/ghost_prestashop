@@ -22,7 +22,7 @@ use PrestaShop\PrestaShop\Core\Multistore\MultistoreContextCheckerInterface;
 final class CartQueryBuilder extends AbstractDoctrineQueryBuilder
 {
     /** @var int */
-    private const CUSTOMER_ONLINE_TIME = 1800; // 30 min
+    private const CUSTOMER_ONLINE_TIME = '30 MINUTE';
 
     /**
      * @param Connection $connection
@@ -55,10 +55,14 @@ final class CartQueryBuilder extends AbstractDoctrineQueryBuilder
             ->addSelect('co.`id_guest` AS customer_online')
             ->addSelect('s.`name` AS shop_name')
             ->addSelect('o.`total_products` AS cart_total')
-            ->addSelect($this->getCartStatusQuery() . ' AS status')
+            ->addSelect("CASE 
+                WHEN o.id_order IS NOT NULL THEN 'ordered'
+                WHEN c.date_add < NOW() - INTERVAL 1 DAY THEN 'abandoned_cart'
+                ELSE 'not_ordered' END AS status")
             ->setParameter('current_date', date('Y-m-d H:i:00', time()))
             ->setParameter('cart_expiration_time', CartStatus::ABANDONED_CART_EXPIRATION_TIME)
         ;
+
 
         $this->searchCriteriaApplicator
             ->applyPagination($searchCriteria, $qb)
@@ -79,22 +83,6 @@ final class CartQueryBuilder extends AbstractDoctrineQueryBuilder
     }
 
     /**
-     * Format cart status query.
-     *
-     * @return string
-     */
-    private function getCartStatusQuery(): string
-    {
-        return '(IF
-           (
-                IFNULL(o.id_order, "not_ordered") = "not_ordered",
-                IF (TIME_TO_SEC(TIMEDIFF(:current_date, c.date_add)) > :cart_expiration_time, "abandoned_cart", "not_ordered"),
-                "ordered"
-           )
-       )';
-    }
-
-    /**
      * Gets query builder with the common sql used for displaying carts list and applying filter actions.
      *
      * @param SearchCriteriaInterface $searchCriteria
@@ -110,12 +98,6 @@ final class CartQueryBuilder extends AbstractDoctrineQueryBuilder
         }
 
         $filters = $searchCriteria->getFilters();
-
-        $qbOnline = $this->connection
-            ->createQueryBuilder()
-            ->select('DISTINCT co.`id_guest`')
-            ->from($this->dbPrefix . 'connections', 'co')
-            ->where('TIME_TO_SEC(TIMEDIFF(\'' . pSQL(date('Y-m-d H:i:00', time())) . '\', `date_add`)) < ' . self::CUSTOMER_ONLINE_TIME);
 
         $qb = $this->connection
             ->createQueryBuilder()
@@ -144,9 +126,9 @@ final class CartQueryBuilder extends AbstractDoctrineQueryBuilder
 
         $qb->leftJoin(
             'c',
-            '(' . $qbOnline->getSQL() . ')',
+            $this->dbPrefix . 'connections',
             'co',
-            'co.`id_guest` = c.`id_guest`'
+            'co.`id_guest` = c.`id_guest` AND co.date_add > NOW() - INTERVAL ' . self::CUSTOMER_ONLINE_TIME
         );
 
         $qb->leftJoin(
@@ -208,7 +190,6 @@ final class CartQueryBuilder extends AbstractDoctrineQueryBuilder
             }
 
             if ('status' === $filterName) {
-                $qb->andWhere($this->getCartStatusQuery() . ' = :' . $filterName);
                 $qb->setParameter($filterName, $filterValue);
                 $qb->setParameter('current_date', date('Y-m-d H:i:00', time()));
                 $qb->setParameter('cart_expiration_time', CartStatus::ABANDONED_CART_EXPIRATION_TIME);
