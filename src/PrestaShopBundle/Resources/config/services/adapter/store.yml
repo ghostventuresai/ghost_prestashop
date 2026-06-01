@@ -14,6 +14,19 @@ services:
     autoconfigure: true
     arguments:
       - '@prestashop.core.domain.store.repository.store_repository'
+      - '@prestashop.core.image.parser.image_tag_source_parser'
+
+  prestashop.adapter.store.command_handler.add_store:
+    class: 'PrestaShop\PrestaShop\Adapter\Store\CommandHandler\AddStoreHandler'
+    autoconfigure: true
+    arguments:
+      - '@prestashop.core.domain.store.repository.store_repository'
+
+  prestashop.adapter.store.command_handler.edit_store:
+    class: 'PrestaShop\PrestaShop\Adapter\Store\CommandHandler\EditStoreHandler'
+    autoconfigure: true
+    arguments:
+      - '@prestashop.core.domain.store.repository.store_repository'
 
   prestashop.adapter.store.command_handler.toggle_store_status:
     class: 'PrestaShop\PrestaShop\Adapter\Store\CommandHandler\ToggleStoreStatusHandler'
@@ -38,6 +51,14 @@ services:
     autoconfigure: true
     arguments:
       - '@prestashop.core.domain.store.repository.store_repository'
+
+  PrestaShop\PrestaShop\Adapter\Image\Uploader\StoreImageUploader: ~
+
+  PrestaShop\PrestaShop\Adapter\Store\ContactDetailsConfiguration:
+    arguments:
+      - '@prestashop.adapter.legacy.configuration'
+      - '@prestashop.adapter.shop.context'
+      - '@prestashop.adapter.multistore_feature'
 
   # deprecated
   prestashop.core.domain.store.repository.store_repository:
