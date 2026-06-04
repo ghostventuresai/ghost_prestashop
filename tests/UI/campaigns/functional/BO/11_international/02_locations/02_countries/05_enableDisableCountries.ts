@@ -176,7 +176,7 @@ describe('BO - International - Countries : Enable / Disable Countries', async ()
     page = await foHummingbirdCheckoutOrderConfirmationPage.closePage(browserContext, page, 0);
 
     await boCountriesPage.resetFilter(page);
-    await boCountriesPage.filterTable(page, 'input', 'b!name', dataCountries.france.name);
+    await boCountriesPage.filterTable(page, 'input', 'name', dataCountries.france.name);
     await boCountriesPage.setCountryStatus(page, 1, false);
 
     const currentStatus = await boCountriesPage.getCountryStatus(page, 1);

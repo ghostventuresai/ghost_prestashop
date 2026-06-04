@@ -211,7 +211,7 @@ describe('BO - International - Countries : CRUD country', async () => {
       await testContext.addContextItem(this, 'testIdentifier', 'filterToUpdate', baseContext);
 
       // Filter
-      await boCountriesPage.filterTable(page, 'input', 'b!name', createCountryData.name);
+      await boCountriesPage.filterTable(page, 'input', 'name', createCountryData.name);
 
       // Check number of countries
       const numberOfCountriesAfterFilter = await boCountriesPage.getNumberOfElementInGrid(page);
@@ -305,7 +305,7 @@ describe('BO - International - Countries : CRUD country', async () => {
       await testContext.addContextItem(this, 'testIdentifier', 'filterToDelete', baseContext);
 
       // Filter
-      await boCountriesPage.filterTable(page, 'input', 'b!name', editCountryData.name);
+      await boCountriesPage.filterTable(page, 'input', 'name', editCountryData.name);
 
       // Check number of countries
       const numberOfCountriesAfterFilter = await boCountriesPage.getNumberOfElementInGrid(page);

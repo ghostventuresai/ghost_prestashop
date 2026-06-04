@@ -86,7 +86,7 @@ describe('BO - International - Countries : Restrict country selections in front 
   it(`should search for the country '${dataCountries.afghanistan.name}'`, async function () {
     await testContext.addContextItem(this, 'testIdentifier', 'filterByNameToEnable', baseContext);
 
-    await boCountriesPage.filterTable(page, 'input', 'b!name', dataCountries.afghanistan.name);
+    await boCountriesPage.filterTable(page, 'input', 'name', dataCountries.afghanistan.name);
 
     const numberOfCountriesAfterFilter = await boCountriesPage.getNumberOfElementInGrid(page);
     expect(numberOfCountriesAfterFilter).to.be.equal(1);
@@ -182,7 +182,7 @@ describe('BO - International - Countries : Restrict country selections in front 
   it(`should search for the country '${dataCountries.afghanistan.name}'`, async function () {
     await testContext.addContextItem(this, 'testIdentifier', 'filterByNameToDisable', baseContext);
 
-    await boCountriesPage.filterTable(page, 'input', 'b!name', dataCountries.afghanistan.name);
+    await boCountriesPage.filterTable(page, 'input', 'name', dataCountries.afghanistan.name);
 
     const numberOfCountriesAfterFilter = await boCountriesPage.getNumberOfElementInGrid(page);
     expect(numberOfCountriesAfterFilter).to.be.equal(1);

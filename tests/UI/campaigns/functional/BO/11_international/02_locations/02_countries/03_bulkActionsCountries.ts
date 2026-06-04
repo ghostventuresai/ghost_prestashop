@@ -122,7 +122,7 @@ describe('BO - International - Countries : Bulk actions', async () => {
       await testContext.addContextItem(this, 'testIdentifier', 'filterToDelete', baseContext);
 
       // Filter
-      await boCountriesPage.filterTable(page, 'input', 'b!name', 'todelete');
+      await boCountriesPage.filterTable(page, 'input', 'name', 'todelete');
 
       // Check number of countries
       const numberOfCountriesAfterFilter = await boCountriesPage.getNumberOfElementInGrid(page);
