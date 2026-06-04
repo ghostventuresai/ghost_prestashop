@@ -39,4 +39,26 @@ class AddressRepository extends AbstractMultiShopObjectModelRepository
 
         return $address;
     }
+
+    /**
+     * @throws CoreException
+     */
+    public function add(Address $address): AddressId
+    {
+        $addressId = $this->addObjectModel($address, Address::class);
+
+        return new AddressId($addressId);
+    }
+
+    /**
+     * @throws CoreException
+     * @throws AttributeNotFoundException
+     */
+    public function delete(AddressId $addressId): void
+    {
+        $this->deleteObjectModel(
+            $this->get($addressId),
+            Address::class
+        );
+    }
 }
