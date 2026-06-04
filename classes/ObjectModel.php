@@ -1,12 +1,25 @@
 <?php
+
 /**
  * For the full copyright and license information, please view the
  * docs/licenses/LICENSE.txt file that was distributed with this source code.
  */
+use PrestaShop\PrestaShop\Adapter\ContainerFinder;
 use PrestaShop\PrestaShop\Adapter\ServiceLocator;
+use PrestaShop\PrestaShop\Core\Exception\ContainerNotFoundException;
+use PrestaShop\PrestaShop\Core\ExtraProperty\Definition\ExtraPropertyDefinitionCollection;
+use PrestaShop\PrestaShop\Core\ExtraProperty\Repository\ExtraPropertyDefinitionRepositoryInterface;
+use PrestaShop\PrestaShop\Core\ExtraProperty\Validation\ExtraPropertyValidationInterface;
+use PrestaShop\PrestaShop\Core\ExtraProperty\Value\ExtraPropertiesBag;
+use PrestaShop\PrestaShop\Core\ExtraProperty\Value\ExtraPropertyReaderInterface;
+use PrestaShop\PrestaShop\Core\ExtraProperty\Value\ExtraPropertyWriterInterface;
 use PrestaShop\PrestaShop\Core\Image\ImageFormatConfiguration;
 use PrestaShopBundle\Translation\TranslatorComponent;
+use Symfony\Component\DependencyInjection\ContainerInterface;
 
+/**
+ * @property ExtraPropertiesBag $extra_properties
+ */
 abstract class ObjectModelCore implements PrestaShop\PrestaShop\Core\Foundation\Database\EntityInterface
 {
     /**
@@ -116,6 +129,23 @@ abstract class ObjectModelCore implements PrestaShop\PrestaShop\Core\Foundation\
 
     /** @var array|null List of specific fields to update (all fields if null). */
     protected $update_fields = null;
+
+    /**
+     * Lazy-loading grouped bag for extra properties on this entity instance.
+     * Null = not yet initialized. Accessed via __get('extra_properties').
+     * Keys are module names; values are ModuleFieldsBag instances keyed by field name.
+     *
+     * @var ExtraPropertiesBag|null
+     */
+    protected $extra_properties_bag = null;
+
+    /**
+     * Typed definition collection for this entity (loaded via getDefinitionCollection()).
+     * Cached for the object's lifetime; null until first access.
+     *
+     * @var ExtraPropertyDefinitionCollection|null
+     */
+    protected $extra_property_definitions = null;
 
     /** @var Db|bool An instance of the db in order to avoid calling Db::getInstance() thousands of times. */
     protected static $db = false;
@@ -521,6 +551,9 @@ abstract class ObjectModelCore implements PrestaShop\PrestaShop\Core\Foundation\
             $entityMultiLangFields = [];
         }
 
+        // Also validate extra properties before any insert to avoid partial writes
+        $this->validateExtraProperties();
+
         if (!$result = Db::getInstance()->insert($this->def['table'], $entityFields, $null_values)) {
             return false;
         }
@@ -568,11 +601,16 @@ abstract class ObjectModelCore implements PrestaShop\PrestaShop\Core\Foundation\
             }
         }
 
-        // @hook actionObject<ObjectClassName>AddAfter
+        $extraResult = true;
+        if ($result) {
+            $extraResult = $this->persistExtraProperties($null_values);
+        }
+
+        // @hook actionObject<ObjectClassName>AddAfter — runs even if extra persistence fails.
         Hook::exec('actionObjectAddAfter', ['object' => $this]);
         Hook::exec('actionObject' . $this->getFullyQualifiedName() . 'AddAfter', ['object' => $this]);
 
-        return $result;
+        return $result && $extraResult;
     }
 
     /**
@@ -713,6 +751,9 @@ abstract class ObjectModelCore implements PrestaShop\PrestaShop\Core\Foundation\
             $multiLangFieldsToUpdate = [];
         }
 
+        // Validate extra properties before any update to avoid partial writes.
+        $this->validateExtraProperties();
+
         if (!$result = Db::getInstance()->update($this->def['table'], $fieldsToUpdate, '`' . pSQL($this->def['primary']) . '` = ' . (int) $this->id, 0, $null_values)) {
             return false;
         }
@@ -792,11 +833,16 @@ abstract class ObjectModelCore implements PrestaShop\PrestaShop\Core\Foundation\
             }
         }
 
-        // @hook actionObject<ObjectClassName>UpdateAfter
+        $extraResult = true;
+        if ($result) {
+            $extraResult = $this->persistExtraProperties($null_values);
+        }
+
+        // @hook actionObject<ObjectClassName>UpdateAfter — runs even if extra persistence fails.
         Hook::exec('actionObjectUpdateAfter', ['object' => $this]);
         Hook::exec('actionObject' . $this->getFullyQualifiedName() . 'UpdateAfter', ['object' => $this]);
 
-        return $result;
+        return $result && $extraResult;
     }
 
     /**
@@ -847,6 +893,19 @@ abstract class ObjectModelCore implements PrestaShop\PrestaShop\Core\Foundation\
 
         if (!$result) {
             return false;
+        }
+
+        // Delete extra property rows from *_extra / *_extra_lang / *_extra_shop
+        if (!$has_multishop_entries && !empty($this->def['table']) && (int) $this->id > 0) {
+            /** @var ExtraPropertyWriterInterface|null $writer */
+            $writer = static::findService(ExtraPropertyWriterInterface::class);
+            if ($writer) {
+                try {
+                    $writer->deleteAll($this->def['table'], $this->def['primary'], (int) $this->id);
+                } catch (Throwable) {
+                    $result = false;
+                }
+            }
         }
 
         // @hook actionObject<ObjectClassName>DeleteAfter
@@ -1001,6 +1060,55 @@ abstract class ObjectModelCore implements PrestaShop\PrestaShop\Core\Foundation\
                     return $errorReturn ? $message : false;
                 }
             }
+        }
+
+        return true;
+    }
+
+    /**
+     * Checks if extra-properties values are valid before database interaction.
+     *
+     * Delegates to ExtraPropertyValueValidator which centralizes all Validate::xxx calls.
+     * Only validates values that are in the write buffer ($extra_properties); if nothing has
+     * been set on this instance, validation is skipped entirely.
+     *
+     * Returns true without validating when the container is unavailable or when
+     * ExtraPropertyValidationInterface is not registered in it (front-office legacy container) —
+     * persistence is still safe because the writer only stores values for registered properties.
+     *
+     * @param bool $die [default=true] If false, return a value instead of throwing an exception on error
+     * @param bool $errorReturn [default=false] If true, return error message instead of false on error
+     *
+     * @return bool|string true, false or error message
+     *
+     * @throws PrestaShopException
+     */
+    public function validateExtraProperties(bool $die = true, bool $errorReturn = false)
+    {
+        // B6: check definitions first (avoids loading bag when entity has no extra fields).
+        $collection = $this->getDefinitionCollection();
+        if ($collection->isEmpty()) {
+            return true;
+        }
+
+        $bag = $this->getExtraPropertiesBag();
+        if (!$bag->hasModifications()) {
+            return true;
+        }
+
+        /** @var ExtraPropertyValidationInterface|null $validator */
+        $validator = self::findService(ExtraPropertyValidationInterface::class);
+        if (!$validator) {
+            return true;
+        }
+
+        $result = $validator->validate($bag->getModifiedValues(), $collection);
+        if (true !== $result) {
+            if ($die) {
+                throw new PrestaShopException($result);
+            }
+
+            return $errorReturn ? $result : false;
         }
 
         return true;
@@ -1728,6 +1836,37 @@ abstract class ObjectModelCore implements PrestaShop\PrestaShop\Core\Foundation\
     }
 
     /**
+     * Returns true when the given ObjectModel class stores lang fields in a per-shop table.
+     *
+     * Reads the static definition of the class (the $definition array) without instantiating it.
+     * Results are cached by class name to avoid repeated reflection across calls.
+     *
+     * Use this static helper instead of $this->isLangMultishop() whenever you need to check
+     * multishop-lang behaviour from outside an ObjectModel instance (e.g. in ExtraPropertyReader,
+     * form builder, or API integrations).
+     *
+     * @param string $className Fully-qualified or short class name of the ObjectModel subclass
+     *
+     * @return bool
+     */
+    public static function isClassLangMultishop(string $className): bool
+    {
+        static $cache = [];
+
+        if (isset($cache[$className])) {
+            return $cache[$className];
+        }
+
+        if (!class_exists($className)) {
+            return $cache[$className] = false;
+        }
+
+        $def = ObjectModel::getDefinition($className);
+
+        return $cache[$className] = !empty($def['multilang']) && !empty($def['multilang_shop']);
+    }
+
+    /**
      * Updates a table and splits the common datas and the shop datas.
      *
      * @param string $classname
@@ -2051,6 +2190,208 @@ abstract class ObjectModelCore implements PrestaShop\PrestaShop\Core\Foundation\
     }
 
     /**
+     * Returns magic properties for legacy ObjectModel usage.
+     *
+     * For 'extra_properties', returns the lazy ExtraPropertiesBag instance so callers can use
+     * grouped array access ($object->extra_properties['module']['field']).
+     *
+     * For all other names, keeps the legacy fallback behavior (null when unresolved).
+     *
+     * @return mixed
+     */
+    public function __get(string $name): mixed
+    {
+        if ('extra_properties' === $name) {
+            return $this->getExtraPropertiesBag();
+        }
+
+        return null;
+    }
+
+    /**
+     * Returns (and lazily creates) the extra properties bag for this instance.
+     *
+     * @return ExtraPropertiesBag
+     */
+    private function getExtraPropertiesBag(): ExtraPropertiesBag
+    {
+        if (null === $this->extra_properties_bag) {
+            $this->extra_properties_bag = $this->createExtraPropertiesBag();
+        }
+
+        return $this->extra_properties_bag;
+    }
+
+    /**
+     * Builds the ExtraPropertiesBag with a loader closure that reads values from the DB.
+     *
+     * The loader returns grouped data (module => [field => value]) which the bag
+     * wraps in ModuleFieldsBag instances. Lang fields carry [id_lang => value] arrays.
+     *
+     * @return ExtraPropertiesBag
+     */
+    private function createExtraPropertiesBag(): ExtraPropertiesBag
+    {
+        return new ExtraPropertiesBag(function (): array {
+            if ((int) $this->id <= 0 || empty($this->def['table'])) {
+                return [];
+            }
+
+            /** @var ExtraPropertyReaderInterface|null $reader */
+            $reader = self::findService(ExtraPropertyReaderInterface::class);
+            if (!$reader) {
+                return [];
+            }
+
+            return $reader->getExtraProperties(
+                $this->def['table'],
+                $this->def['primary'],
+                (int) $this->id,
+                null,
+                Context::getContext()->getShopConstraint(),
+                (bool) $this->isLangMultishop()
+            );
+        });
+    }
+
+    /**
+     * Returns (and lazily loads) the definition collection for this entity.
+     *
+     * Uses ExtraPropertyDefinitionRepositoryInterface via ContainerFinder.
+     */
+    private function getDefinitionCollection(): ExtraPropertyDefinitionCollection
+    {
+        if (null !== $this->extra_property_definitions) {
+            return $this->extra_property_definitions;
+        }
+
+        $this->extra_property_definitions = ExtraPropertyDefinitionCollection::empty();
+
+        if (empty($this->def['table'])) {
+            return $this->extra_property_definitions;
+        }
+
+        /** @var ExtraPropertyDefinitionRepositoryInterface|null $repository */
+        $repository = self::findService(ExtraPropertyDefinitionRepositoryInterface::class);
+        if (!$repository) {
+            return $this->extra_property_definitions;
+        }
+
+        $this->extra_property_definitions = $repository->getDefinitionCollection($this->def['table']);
+
+        return $this->extra_property_definitions;
+    }
+
+    /**
+     * Persists runtime extra properties into dedicated *_extra tables.
+     *
+     * Uses ExtraPropertyWriterInterface via ContainerFinder (Symfony service,
+     * available in both FO and BO contexts via common.yml).
+     *
+     * @param bool $nullValues
+     *
+     * @return bool
+     */
+    protected function persistExtraProperties(bool $nullValues = false): bool
+    {
+        if (empty($this->def['table']) || (int) $this->id <= 0) {
+            return true;
+        }
+
+        // B6: check definitions before bag to avoid a container lookup + DB read when no extras are registered.
+        $collection = $this->getDefinitionCollection();
+        if ($collection->isEmpty()) {
+            return true;
+        }
+
+        $bag = $this->getExtraPropertiesBag();
+        if (!$bag->hasModifications()) {
+            return true;
+        }
+
+        $modifiedValues = $bag->getModifiedValues();
+        $entityValues = [];
+        $langValuesByIdLang = [];
+        $shopValues = [];
+
+        foreach ($collection as $definition) {
+            $fieldScope = $definition->getScope()->value;
+            $columnName = $definition->getStorageColumnName();
+            if (!array_key_exists($columnName, $modifiedValues)) {
+                continue;
+            }
+            $value = $modifiedValues[$columnName];
+            if ($nullValues && '' === $value) {
+                $value = null;
+            }
+            // When nullValues=false (default), do not persist explicit NULLs.
+            // This avoids inserting NULL into NOT NULL columns and lets SQL defaults apply on first insert.
+            if (null === $value && !$nullValues) {
+                continue;
+            }
+
+            if ('lang' === $fieldScope) {
+                // B5: accept [id_lang => value] arrays (multi-lang) or scalar (current lang only).
+                if (is_array($value)) {
+                    foreach ($value as $langId => $langVal) {
+                        if ((int) $langId > 0) {
+                            $langValuesByIdLang[(int) $langId][$columnName] = $langVal;
+                        }
+                    }
+                } else {
+                    $langId = $this->resolveCurrentLangId();
+                    if ($langId > 0) {
+                        $langValuesByIdLang[$langId][$columnName] = $value;
+                    }
+                }
+            } elseif ('shop' === $fieldScope) {
+                $shopValues[$columnName] = $value;
+            } else {
+                $entityValues[$columnName] = $value;
+            }
+        }
+
+        if (empty($entityValues) && empty($langValuesByIdLang) && empty($shopValues)) {
+            return true;
+        }
+
+        /** @var ExtraPropertyWriterInterface $writer|null */
+        $writer = self::findService(ExtraPropertyWriterInterface::class);
+        if (!$writer) {
+            return true;
+        }
+
+        try {
+            $writer->writeAll(
+                $this->def['table'],
+                $this->def['primary'],
+                (int) $this->id,
+                $entityValues,
+                $langValuesByIdLang,
+                $shopValues,
+                Context::getContext()->getShopConstraint()
+            );
+        } catch (Throwable) {
+            return false;
+        }
+
+        return true;
+    }
+
+    /**
+     * Returns the effective lang id for extra properties storage.
+     * Uses the object's own id_lang when set, falls back to the current context language.
+     *
+     * @return int
+     */
+    protected function resolveCurrentLangId(): int
+    {
+        return ((int) $this->id_lang > 0)
+            ? (int) $this->id_lang
+            : (int) Context::getContext()->language->id;
+    }
+
+    /**
      * Set a list of specific fields to update
      * array(field1 => true, field2 => false,
      * langfield1 => array(1 => true, 2 => false)).
@@ -2125,5 +2466,20 @@ abstract class ObjectModelCore implements PrestaShop\PrestaShop\Core\Foundation\
         }
 
         return $shopIdsList;
+    }
+
+    protected static function findContainer(): ?ContainerInterface
+    {
+        try {
+            return (new ContainerFinder(Context::getContext()))->getContainer();
+        } catch (ContainerNotFoundException) {
+        }
+
+        return null;
+    }
+
+    protected static function findService(string $serviceName): ?object
+    {
+        return static::findContainer()?->get($serviceName);
     }
 }

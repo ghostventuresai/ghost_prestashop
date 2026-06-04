@@ -13,6 +13,7 @@ use Closure;
 use Countable;
 use Iterator;
 use JsonSerializable;
+use PrestaShop\PrestaShop\Core\ExtraProperty\Value\ExtraPropertiesLazyArray;
 use PrestaShop\PrestaShop\Core\Util\Inflector;
 use ReflectionClass;
 use ReflectionException;
@@ -48,6 +49,13 @@ use RuntimeException;
  */
 abstract class AbstractLazyArray implements Iterator, ArrayAccess, Countable, JsonSerializable
 {
+    /**
+     * When set by a concrete LazyArray, exposes front-office extra fields under the `extraProperties` key.
+     *
+     * @var ExtraPropertiesLazyArray|null
+     */
+    protected $extraPropertiesLazyArray = null;
+
     /**
      * @var ArrayObject
      */
@@ -87,6 +95,25 @@ abstract class AbstractLazyArray implements Iterator, ArrayAccess, Countable, Js
             }
         }
         $this->arrayAccessIterator = $this->arrayAccessList->getIterator();
+    }
+
+    /**
+     * Returns extra fields grouped by module for front-office templates (`extraProperties` in Smarty).
+     *
+     * Concrete LazyArrays assign {@see AbstractLazyArray::$extraPropertiesLazyArray} in their constructor
+     * (typically via {@see ExtraPropertiesLazyArray::fromObjectModel()} or
+     * {@see ExtraPropertiesLazyArray::fromObjectModelClass()}).
+     *
+     * @return array<string, array<string, mixed>>
+     */
+    #[LazyArrayAttribute(arrayAccess: true, indexName: 'extra_properties')]
+    public function getExtraProperties(): array
+    {
+        if (null === $this->extraPropertiesLazyArray) {
+            return [];
+        }
+
+        return $this->extraPropertiesLazyArray->getValues();
     }
 
     /**

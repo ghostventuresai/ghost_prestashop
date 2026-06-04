@@ -11,17 +11,15 @@
 1. [Overview & Naming Conventions](#1-overview--naming-conventions)
 2. [Database Structure](#2-database-structure)
 3. [Core Services](#3-core-services)
-4. [CQRS Domain Layer (Partial)](#4-cqrs-domain-layer-partial)
-5. [Module Integration](#5-module-integration)
-6. [ObjectModel Integration (Front-Office)](#6-objectmodel-integration-front-office)
-7. [Admin API Integration](#7-admin-api-integration)
-8. [Back-Office Form Integration](#8-back-office-form-integration)
-9. [Grid Integration](#9-grid-integration)
-10. [Supported Types](#10-supported-types)
-11. [Performance Considerations](#11-performance-considerations)
-12. [Conflict Handling](#12-conflict-handling)
-13. [Backward Compatibility](#13-backward-compatibility)
-14. [Phased Implementation Plan](#14-phased-implementation-plan)
+4. [Module Integration](#4-module-integration)
+5. [ObjectModel Integration (Front-Office)](#5-objectmodel-integration-front-office)
+6. [Admin API Integration](#6-admin-api-integration)
+7. [Back-Office Form Integration](#7-back-office-form-integration)
+8. [Grid Integration](#8-grid-integration)
+9. [Supported Types](#9-supported-types)
+10. [Performance Considerations](#10-performance-considerations)
+11. [Conflict Handling](#11-conflict-handling)
+12. [Testing Strategy](#12-testing-strategy)
 
 ---
 
@@ -38,7 +36,7 @@ Modules can register **extra properties** on existing entities (Product, Custome
 | **Namespace** | `PrestaShop\PrestaShop\Core\ExtraProperty` |
 | **Directory** | `src/Core/ExtraProperty/` |
 | **DB table suffix** | `_extra`, `_extra_lang`, `_extra_shop` |
-| **Column naming** | `{module_name}_{field_name}` |
+| **Column naming** | `{module_name}_{field_name}` (core fields: `{field_name}` only) |
 | **Column name max length** | 64 characters (MariaDB identifier limit) |
 
 ### Scopes
@@ -50,6 +48,8 @@ Extra properties support three scopes, mirroring PrestaShop's native multilang/m
 | `Common` | `{entity}_extra` | Same value across all shops and languages |
 | `Lang` | `{entity}_extra_lang` | Value varies per language (and per shop if multilang_shop) |
 | `Shop` | `{entity}_extra_shop` | Value varies per shop |
+
+Scope identifiers are lowercase strings (`common`, `lang`, `shop`) matching the string-backed `ExtraPropertyScope` enum values and the `scope` ENUM column in the DB.
 
 ---
 
@@ -63,41 +63,57 @@ This table is the central registry of all registered extra properties. It is cre
 CREATE TABLE IF NOT EXISTS `PREFIX_extra_property_definition` (
   `id_extra_property_definition` int(10) unsigned NOT NULL AUTO_INCREMENT,
   `entity_name` varchar(64) NOT NULL,
-  `module_name` varchar(64) NOT NULL,
-  `field_name` varchar(64) NOT NULL,
-  `column_name` varchar(64) NOT NULL,
-  `type` tinyint(2) unsigned NOT NULL,
-  `scope` tinyint(1) unsigned NOT NULL DEFAULT 1,
-  `required` tinyint(1) unsigned NOT NULL DEFAULT 0,
+  `module_name` varchar(64) DEFAULT NULL,
+  `property_name` varchar(64) NOT NULL,
+  `type` ENUM('int','bool','string','float','date','html','json','choice') NOT NULL DEFAULT 'string',
+  `size` smallint(5) unsigned DEFAULT NULL,
+  `scope` ENUM('common','lang','shop') NOT NULL DEFAULT 'common',
+  `sql_index` ENUM('none','key','unique') NOT NULL DEFAULT 'none',
+  `form_required` tinyint(1) unsigned NOT NULL DEFAULT '0',
   `default_value` varchar(255) DEFAULT NULL,
-  `size` int(10) unsigned DEFAULT NULL,
-  `validate` varchar(64) DEFAULT NULL,
-  `choices` text DEFAULT NULL,
-  `api_visible` tinyint(1) unsigned NOT NULL DEFAULT 1,
-  `date_add` datetime NOT NULL,
-  `date_upd` datetime NOT NULL,
+  `validator` varchar(255) DEFAULT NULL,
+  `display_api` tinyint(1) unsigned NOT NULL DEFAULT '0',
+  `display_form` tinyint(1) unsigned NOT NULL DEFAULT '1',
+  `display_front` tinyint(1) unsigned NOT NULL DEFAULT '1',
+  `associated_grids` text DEFAULT NULL,
+  `form_field_type` varchar(255) DEFAULT NULL,
+  `form_options` text DEFAULT NULL,
+  `form_position` varchar(255) DEFAULT NULL,
+  `label_wording` varchar(191) DEFAULT NULL,
+  `label_domain` varchar(255) DEFAULT NULL,
+  `description_wording` varchar(191) DEFAULT NULL,
+  `description_domain` varchar(255) DEFAULT NULL,
   PRIMARY KEY (`id_extra_property_definition`),
-  UNIQUE KEY `entity_module_field` (`entity_name`, `module_name`, `field_name`),
-  KEY `entity_name` (`entity_name`),
+  UNIQUE KEY `extra_property_definition_unique` (`entity_name`, `module_name`, `property_name`, `scope`),
+  KEY `entity_name` (`entity_name`, `scope`),
   KEY `module_name` (`module_name`)
 ) ENGINE=ENGINE_TYPE DEFAULT CHARSET=utf8mb4 COLLATION;
 ```
 
 **Key fields:**
 - `entity_name`: the ObjectModel table name (e.g., `product`, `customer`, `order`)
-- `module_name`: the module's technical name (e.g., `mymodule`)
-- `field_name`: the property name within the module (e.g., `custom_size`)
-- `column_name`: computed as `{module_name}_{field_name}` (e.g., `mymodule_custom_size`)
-- `type`: maps to `ExtraPropertyType` enum backed values
-- `scope`: maps to `ExtraPropertyScope` enum backed values
-- `choices`: JSON-encoded array for `ExtraPropertyType::Choice` fields
+- `module_name`: the module's technical name; `NULL` = core field (no module owner)
+- `property_name`: the property name within the module (e.g., `custom_size`)
+- `type`: maps to `ExtraPropertyType` string-backed enum values (`'int'`, `'bool'`, `'string'`, …)
+- `scope`: maps to `ExtraPropertyScope` string-backed enum values (`'common'`, `'lang'`, `'shop'`)
+- `sql_index`: index strategy — `'none'`, `'key'` (standard index), or `'unique'` (unique constraint)
+- `size`: for `string` type only: varchar column length (defaults to 255 when `NULL`). Ignored for all other types.
+- `default_value`: SQL DEFAULT clause value (stored as varchar, cast to the appropriate type during DDL generation)
+- `display_api`: when `1`, the field is included in Admin API responses
+- `display_form`: when `1`, the field is included in BO forms
+- `display_front`: when `1`, the field is returned by `ExtraPropertiesLazyArray::getValues()` for FO templates
+- `associated_grids`: JSON-encoded array of grid placement entries in `"gridId[.columnId[:before|after]]"` format (e.g. `["product.reference:after","product_catalog"]`); `NULL` = not shown in any grid. Each gridId must be unique within the array. Parsed by `ExtraPropertyNaming::parseGridEntry()`.
+- `form_field_type`: optional Symfony form type FQCN override for BO forms
+- `form_options`: optional JSON-encoded array of extra options merged into the Symfony form type constructor call
+- `form_position`: optional dot-notation form path to control where the field is injected in the BO form tree
+- `label_wording`, `label_domain`: i18n label for BO (wording + translation domain, resolved at runtime)
+- `description_wording`, `description_domain`: i18n description for BO
 
 ### 2.2. Dynamic Entity Extra Tables
 
-These tables are created dynamically by the `ExtraPropertySchemaManager` when the first extra property is registered for an entity. Columns are added/removed as modules register/unregister properties.
+These tables are created dynamically by the `ExtraPropertySchemaManager` when the first extra property is registered for an entity.
 
 **Common extra table** — `PREFIX_{entity}_extra`:
-
 ```sql
 CREATE TABLE IF NOT EXISTS `PREFIX_product_extra` (
   `id_product` int(10) unsigned NOT NULL,
@@ -106,7 +122,6 @@ CREATE TABLE IF NOT EXISTS `PREFIX_product_extra` (
 ```
 
 **Lang extra table** — `PREFIX_{entity}_extra_lang`:
-
 ```sql
 CREATE TABLE IF NOT EXISTS `PREFIX_product_extra_lang` (
   `id_product` int(10) unsigned NOT NULL,
@@ -117,7 +132,6 @@ CREATE TABLE IF NOT EXISTS `PREFIX_product_extra_lang` (
 ```
 
 **Shop extra table** — `PREFIX_{entity}_extra_shop`:
-
 ```sql
 CREATE TABLE IF NOT EXISTS `PREFIX_product_extra_shop` (
   `id_product` int(10) unsigned NOT NULL,
@@ -126,26 +140,22 @@ CREATE TABLE IF NOT EXISTS `PREFIX_product_extra_shop` (
 ) ENGINE=ENGINE_TYPE DEFAULT CHARSET=utf8mb4 COLLATION;
 ```
 
-Columns are added dynamically via `ALTER TABLE ADD COLUMN` when a module registers an extra property. For example:
-
-```sql
-ALTER TABLE `PREFIX_product_extra` ADD COLUMN `mymodule_custom_size` varchar(255) DEFAULT NULL;
-ALTER TABLE `PREFIX_product_extra_lang` ADD COLUMN `mymodule_custom_label` varchar(255) DEFAULT NULL;
-ALTER TABLE `PREFIX_product_extra_shop` ADD COLUMN `mymodule_shop_flag` tinyint(1) DEFAULT 0;
-```
+Columns are added dynamically via `ALTER TABLE ADD COLUMN` when a module registers an extra property.
 
 ### 2.3. Column Type Mapping
 
 | ExtraPropertyType | SQL Column Type |
 |---|---|
-| `Int` | `int(10) DEFAULT NULL` |
-| `Bool` | `tinyint(1) DEFAULT 0` |
-| `String` | `varchar({size}) DEFAULT NULL` (size defaults to 255) |
-| `Float` | `decimal(20,6) DEFAULT NULL` |
-| `Date` | `datetime DEFAULT NULL` |
-| `Html` | `text DEFAULT NULL` |
-| `Json` | `text DEFAULT NULL` |
-| `Choice` | `varchar(64) DEFAULT NULL` |
+| `INT` | `int(10) DEFAULT NULL` |
+| `BOOL` | `tinyint(1) DEFAULT 0` |
+| `STRING` | `varchar({size}) DEFAULT NULL` (size defaults to 255) |
+| `FLOAT` | `decimal(20,6) DEFAULT NULL` |
+| `DATE` | `datetime DEFAULT NULL` |
+| `HTML` | `text DEFAULT NULL` |
+| `JSON` | `text DEFAULT NULL` |
+| `CHOICE` | `ENUM('val1','val2',...) DEFAULT NULL` |
+
+The `choice` type generates a MySQL `ENUM` DDL. The allowed values come from `ExtraPropertyOptions::$enumValues`. `ColumnDefinitionMapper` handles `$size` (String type only), `$defaultValue`, and `$nullable`.
 
 ---
 
@@ -158,1183 +168,575 @@ src/Core/ExtraProperty/
 ├── ARCHITECTURE.md
 ├── ExtraPropertyType.php
 ├── ExtraPropertyScope.php
-├── ExtraPropertyDefinition.php
-├── ExtraPropertyDefinitionCollection.php
-├── ExtraPropertiesLazyArray.php
+├── ExtraPropertySqlIndex.php
+├── ExtraPropertyNaming.php              ← centralized naming utility
 ├── ExtraPropertyOptions.php
+├── ExtraPropertyDefinitionCollection.php
+├── ExtraPropertyScopeGrouper.php
+├── ExtraPropertiesBag.php               ← lazy-loading grouped bag (module → ModuleFieldsBag)
+├── ModuleFieldsBag.php                  ← per-module ArrayAccess bag (field → value, dirty-tracking)
+├── Definition/
+│   ├── ExtraPropertyDefinitionInfo.php              ← immutable typed VO (registry read-side)
+│   └── CachedExtraPropertyDefinitionRepository.php ← read-only cache decorator
 ├── Registry/
-│   ├── ExtraPropertyRegistryInterface.php
-│   ├── ExtraPropertyRegistry.php
-│   └── CachedExtraPropertyRegistry.php
+│   ├── ExtraPropertyRegistryInterface.php    ← write API (register/unregister)
+│   ├── ExtraPropertyRegistry.php             ← pure implementation (no cache)
+│   └── CachedExtraPropertyRegistry.php      ← cache-invalidating decorator
+├── Repository/
+│   ├── ExtraPropertyDefinitionRepositoryInterface.php  ← 2-method read contract
+│   ├── ExtraPropertyDefinitionWriterInterface.php      ← write contract (save/delete)
+│   └── ExtraPropertyDefinitionRepository.php           ← DBAL implementation
 ├── Schema/
 │   ├── ExtraPropertySchemaManagerInterface.php
-│   ├── ExtraPropertySchemaManager.php
-│   ├── CacheInvalidatingSchemaManager.php
-│   └── ColumnDefinitionMapper.php
-├── Storage/
+│   ├── ColumnDefinitionMapper.php
+│   └── ExtraPropertySchemaManager.php       ← raw DDL via DBAL
+├── Value/
 │   ├── ExtraPropertyReaderInterface.php
-│   ├── ExtraPropertyReader.php
 │   ├── ExtraPropertyWriterInterface.php
-│   └── ExtraPropertyWriter.php
-├── Repository/
-│   └── ExtraPropertyDefinitionRepository.php
-├── Grid/
-│   └── ExtraPropertyGridHelper.php
+│   ├── ExtraPropertyReader.php
+│   ├── ExtraPropertyWriter.php
+│   └── ExtraPropertiesLazyArray.php         ← FO value bag for presenters
+├── Validation/
+│   ├── ExtraPropertyValidationInterface.php
+│   └── ExtraPropertyValueValidator.php
 ├── Form/
-│   └── ExtraPropertyFormHelper.php
+│   ├── ExtraPropertiesFormBuilderModifier.php
+│   └── ExtraPropertiesFormDataPersister.php
+└── Grid/
+    ├── ExtraPropertiesGridDefinitionModifier.php
+    └── ExtraPropertiesGridQueryBuilderModifier.php
+
+src/PrestaShopBundle/ApiPlatform/ExtraProperties/
+└── ExtraPropertiesApiService.php
+
+src/Core/Domain/ExtraProperty/
 └── Exception/
-    ├── ExtraPropertyException.php
-    ├── ExtraPropertyNotFoundException.php
-    ├── ExtraPropertyConflictException.php
-    ├── InvalidExtraPropertyTypeException.php
-    └── ExtraPropertySchemaException.php
+    └── ExtraPropertyDomainException.php
 ```
 
 ### 3.2. ExtraPropertyType
 
-PHP enum for supported field types:
+String-backed PHP enum. Case names are uppercase (`INT`, `BOOL`, `STRING`, …); values are lowercase SQL literals matching the DB ENUM column.
 
 ```php
-namespace PrestaShop\PrestaShop\Core\ExtraProperty;
-
-enum ExtraPropertyType: int
+enum ExtraPropertyType: string
 {
-    case Int = 1;
-    case Bool = 2;
-    case String = 3;
-    case Float = 4;
-    case Date = 5;
-    case Html = 6;
-    case Json = 7;
-    case Choice = 8;
+    case INT = 'int';
+    case BOOL = 'bool';
+    case STRING = 'string';
+    case FLOAT = 'float';
+    case DATE = 'date';
+    case HTML = 'html';
+    case JSON = 'json';
+    case CHOICE = 'choice';
 }
 ```
 
 ### 3.3. ExtraPropertyScope
 
-PHP enum for property scope:
+String-backed PHP enum. Values match the DB ENUM literals.
 
 ```php
-namespace PrestaShop\PrestaShop\Core\ExtraProperty;
-
-enum ExtraPropertyScope: int
+enum ExtraPropertyScope: string
 {
-    case Common = 1;
-    case Lang = 2;
-    case Shop = 3;
+    case Common = 'common';
+    case Lang = 'lang';
+    case Shop = 'shop';
 }
 ```
 
-### 3.4. ExtraPropertyDefinition
+### 3.4. ExtraPropertyDefinitionInfo
 
-Value object holding all metadata for a single extra property. Combines the required identification fields with the optional configuration from `ExtraPropertyOptions`.
+Immutable typed VO located in `src/Core/ExtraProperty/Definition/ExtraPropertyDefinitionInfo.php`. Used throughout the Symfony service layer (repository reads, form/grid modifiers, reader, API service). Built from a raw DB row via `ExtraPropertyDefinitionInfo::fromRow(array $row): self`. Exposes typed getters and derives the physical storage column name on-the-fly via `ExtraPropertyNaming::storageColumnName()`.
+
+There is no legacy ObjectModel for extra property definitions — `ExtraPropertyDefinitionInfo` is the only representation.
+
+### 3.5. ExtraPropertyNaming
+
+Centralized naming utility that eliminates duplicated private methods across files.
 
 ```php
-namespace PrestaShop\PrestaShop\Core\ExtraProperty;
-
-class ExtraPropertyDefinition
+class ExtraPropertyNaming
 {
-    public function __construct(
-        private readonly string $entityName,
-        private readonly string $moduleName,
-        private readonly string $fieldName,
-        private readonly ExtraPropertyType $type,
-        private readonly ExtraPropertyScope $scope = ExtraPropertyScope::Common,
-        private readonly ExtraPropertyOptions $options = new ExtraPropertyOptions(),
-    ) {}
+    public const CORE_MODULE_KEY = '_core';
 
-    public function getColumnName(): string
-    {
-        return $this->moduleName . '_' . $this->fieldName;
-    }
+    /** Returns the extra table name: "{entity}_extra[_{scope}]" */
+    public static function extraTableName(string $entityName, string $fieldScope): string;
 
-    public function getOptions(): ExtraPropertyOptions
-    {
-        return $this->options;
-    }
+    /** Returns the storage column name: "{module}_{field}" (or "{field}" for core, module = null) */
+    public static function storageColumnName(?string $moduleName, string $fieldName): string;
 
-    // ... getters for entityName, moduleName, fieldName, type, scope
+    /** Returns the BO form field name and grid column alias: "extra_{scope}_{module}_{field}" */
+    public static function formFieldName(string $moduleName, string $fieldName, string $scope): string;
+
+    /** Normalizes module_name: null, '' or '_core' → '_core', otherwise returns the value as-is */
+    public static function displayModuleKey(?string $moduleName): string;
 }
 ```
 
-### 3.5. ExtraPropertyOptions
+Note: `storageColumnName()` accepts `?string $moduleName` — `null` means a core field (no prefix).
 
-DTO for the optional configuration passed to `registerExtraProperty()`. Provides a clear contract with IDE autocompletion.
+### 3.6. ExtraPropertyOptions
+
+DTO passed to `registerExtraProperty()`. All fields are `readonly`.
 
 ```php
-namespace PrestaShop\PrestaShop\Core\ExtraProperty;
-
 class ExtraPropertyOptions
 {
     public function __construct(
-        public readonly bool $required = false,
-        public readonly ?string $defaultValue = null,
+        public readonly ExtraPropertyType $type = ExtraPropertyType::STRING,
+        public readonly ExtraPropertyScope $scope = ExtraPropertyScope::COMMON,
+        public readonly ?array $enumValues = null,
+        public readonly int|float|string|bool|null $defaultValue = null,
+        public readonly bool $nullable = true,
+        public readonly bool $formRequired = false,
         public readonly ?int $size = null,
-        public readonly ?string $validate = null,
-        public readonly ?array $choices = null,
-        public readonly bool $apiVisible = true,
-        public readonly ?string $apiMapping = null,
-        public readonly ?string $formPosition = null,
-        public readonly ?string $formType = null,
+        public readonly ?string $moduleName = null,
+        public readonly ?string $labelWording = null,
+        public readonly ?string $labelDomain = null,
+        public readonly ?string $descriptionWording = null,
+        public readonly ?string $descriptionDomain = null,
+        public readonly ExtraPropertySqlIndex $sqlIndex = ExtraPropertySqlIndex::NONE,
+        public readonly ?string $formFieldType = null,
         public readonly ?array $formOptions = null,
+        public readonly ?string $validator = null,
+        public readonly bool $displayApi = false,
+        public readonly bool $displayForm = true,
+        public readonly bool $displayFront = true,
+        public readonly ?array $associatedGrids = null,  // e.g. ['product.reference:after', 'product_catalog']
+        public readonly ?string $formPosition = null,
     ) {}
+
+    public function withModuleName(string $moduleName): self;
 }
 ```
 
-Usage:
+### 3.7. ExtraPropertyRegistry
+
+The registry is split into three layers:
+
+**`ExtraPropertyDefinitionRepositoryInterface`** (read, 2 methods):
+- `getDefinitionCollection(string $entityName): ExtraPropertyDefinitionCollection`
+- `findDefinitionByModuleAndField(string $entityName, ?string $moduleName, string $fieldName, string $fieldScope): ?ExtraPropertyDefinitionInfo`
+
+All read methods return typed `ExtraPropertyDefinitionInfo` value objects. The interface is resolved to `CachedExtraPropertyDefinitionRepository` in the DI container.
+
+**`ExtraPropertyRegistryInterface`** (write-only):
+- `register(string $entityName, string $propertyName, ExtraPropertyOptions $options): bool`
+- `unregister(string $entityName, string $propertyName, ?string $moduleName, ExtraPropertyScope $fieldScope, bool $dropColumn): bool`
+
+**`ExtraPropertyRegistry`** (pure, no cache): orchestrates register/unregister — validates input, calls `ExtraPropertySchemaManagerInterface` to create tables/columns, calls `ExtraPropertyDefinitionWriterInterface` to persist. Blocks storage-critical changes (type, size, scope, defaultValue) on already-registered definitions to prevent destructive ALTER TABLE.
+
+**`CachedExtraPropertyRegistry`** (cache-invalidating decorator): wraps `ExtraPropertyRegistry`. Single point of cache invalidation after every `register()` or `unregister()` call. `ExtraPropertyRegistryInterface` is resolved to this class in the DI container.
+
+**`CachedExtraPropertyDefinitionRepository`**: read-only cache decorator wrapping `ExtraPropertyDefinitionRepository`. Receives a single `CacheInterface $definitionCache` (filesystem pool). The cache key is computed by the public static method `CachedExtraPropertyDefinitionRepository::buildCacheKey(string $entityName)` — used by both the repository and the registry decorator.
+
+### 3.8. ExtraPropertyDefinitionCollection
+
+Immutable collection of `ExtraPropertyDefinitionInfo` with chainable `filter*()` methods:
+
+- `filterByForm(): self` — only definitions with `display_form = true`
+- `filterByGrid(string $gridId): self` — only definitions where `associated_grids` contains `$gridId`
+- `filterForFrontOffice(): self` — only definitions with `display_front = true`
+- `filterByApi(): self` — only definitions with `display_api = true`
+- `filterByModuleName(?string $moduleName): self`
+- `filterByScope(ExtraPropertyScope|string $scope): self`
+- `filterByEntity(string $entityName): self`
+- `isEmpty(): bool`
+- `static empty(): self` — returns a shared empty singleton
+
+### 3.9. ExtraPropertyValidationInterface
+
+Centralized validation contract:
+
 ```php
-$this->registerExtraProperty(
-    'product',
-    'custom_size',
-    ExtraPropertyType::String,
-    ExtraPropertyScope::Common,
-    new ExtraPropertyOptions(size: 64, validate: 'isGenericName'),
-);
+interface ExtraPropertyValidationInterface
+{
+    public function isTableOrIdentifier(string $value): bool;
+    public function isModuleName(string $value): bool;
+
+    /** Returns true on success, or a translated error message string on failure. */
+    public function validateValue(ExtraPropertyDefinitionInfo $definition, mixed $value): bool|string;
+}
 ```
 
-### 3.6. ExtraPropertyRegistry
+`ExtraPropertyValueValidator` is the concrete implementation. Uses pure regex — no legacy ObjectModel dependency.
 
-The registry loads all registered definitions from `ps_extra_property_definition`. The interface focuses purely on reading definitions; caching is handled via decoration.
-
-**Interface**: `ExtraPropertyRegistryInterface`
-
-Key methods:
-- `getByEntity(string $entityName): ExtraPropertyDefinitionCollection` — get all definitions for an entity
-- `getByModule(string $moduleName): ExtraPropertyDefinitionCollection` — get all definitions for a module
-- `get(string $entityName, string $moduleName, string $fieldName, ExtraPropertyScope $scope): ?ExtraPropertyDefinition` — get a specific definition
-- `getAll(): ExtraPropertyDefinitionCollection`
-- `hasExtraProperties(string $entityName): bool` — fast check used for lazy loading optimization
-
-**Implementation**: `ExtraPropertyRegistry` implements the interface by querying `ExtraPropertyDefinitionRepository` directly.
-
-**Cache decorator**: `CachedExtraPropertyRegistry` decorates `ExtraPropertyRegistryInterface`, using Symfony's `cache.app` pool to cache results. It exposes an additional `invalidateCache(): void` method (not part of the interface) for cache invalidation.
-
-### 3.6. ExtraPropertySchemaManager
-
-Manages the dynamic creation/modification of `_extra`, `_extra_lang`, and `_extra_shop` tables. Uses `Doctrine\DBAL\Connection`.
-
-**Interface**: `ExtraPropertySchemaManagerInterface`
-
-Key methods:
-- `ensureTableExists(string $entityName, int $scope): void` — creates the table if it doesn't exist
-- `addColumn(ExtraPropertyDefinition $definition): void` — adds a column to the appropriate table
-- `removeColumn(ExtraPropertyDefinition $definition): void` — drops a column
-- `dropTableIfEmpty(string $entityName, int $scope): void` — drops the table if no dynamic columns remain
-
-**Cache-invalidating decorator**: `CacheInvalidatingSchemaManager` decorates `ExtraPropertySchemaManagerInterface`. After any schema mutation (`addColumn`, `removeColumn`, `dropTableIfEmpty`), it calls `CachedExtraPropertyRegistry::invalidateCache()` to ensure the registry cache stays in sync with the DB schema. This keeps cache invalidation decoupled from the registry interface itself.
-
-### 3.7. ColumnDefinitionMapper
-
-Maps `ExtraPropertyType` constants to SQL column definitions. Used by `ExtraPropertySchemaManager`.
-
-### 3.8. ExtraPropertyReader
+### 3.10. ExtraPropertyReader
 
 Reads extra property values from `_extra` tables. Uses `Doctrine\DBAL\Connection`.
 
-**Interface**: `ExtraPropertyReaderInterface`
+**Interface**: `ExtraPropertyReaderInterface` (`src/Core/ExtraProperty/Value/`)
 
-Key methods:
-- `getExtraProperties(string $entityName, int $entityId, ?int $langId = null, ?int $shopId = null): array` — returns `['column_name' => value, ...]`
-- `getExtraPropertiesForIds(string $entityName, array $entityIds, ?int $langId, ?int $shopId): array` — bulk read for lists/grids, returns `[entityId => ['column_name' => value, ...], ...]`
+```php
+public function getExtraProperties(
+    string $entityName,
+    string $primaryKeyName,
+    int $entityId,
+    ?int $langId,
+    ShopConstraint $shopConstraint,
+    bool $isLangMultishop = false,
+): array;
+```
 
-**Performance**: checks the registry first; if no extra properties exist for the entity, returns empty array immediately without DB query.
+Return format: `['module_key' => ['field_name' => value]]` where `module_key` is `ExtraPropertyNaming::displayModuleKey($moduleName)` (`'_core'` for core fields).
 
-### 3.9. ExtraPropertyWriter
+Lang-scope semantics:
+- `$langId = null` → lang-scope fields returned as `[id_lang => value]` (all languages; BO forms, Admin API)
+- `$langId = int` → lang-scope fields returned as scalar (specific language; FO pattern)
 
-Writes extra property values to `_extra` tables. Uses `INSERT ... ON DUPLICATE KEY UPDATE` for upsert behavior.
+Shop-scope semantics:
+- `ShopConstraint::shop($id)` → scalar value for that shop
+- `ShopConstraint::allShops()` → `[id_shop => value]` (Admin API)
 
-**Interface**: `ExtraPropertyWriterInterface`
+Performance: if no definitions exist for the entity, returns `[]` immediately without DB query.
 
-Key methods:
-- `saveExtraProperties(string $entityName, int $entityId, array $values, ?int $langId = null, ?int $shopId = null): void`
-- `deleteExtraProperties(string $entityName, int $entityId): void` — deletes rows from all three extra tables
+### 3.11. ExtraPropertyWriter
 
-### 3.10. ExtraPropertyDefinitionRepository
+Writes extra property values to `_extra` tables via `INSERT ... ON DUPLICATE KEY UPDATE`.
 
-CRUD operations for the `ps_extra_property_definition` table. Uses `Doctrine\DBAL\Connection`.
+**Interface**: `ExtraPropertyWriterInterface` (`src/Core/ExtraProperty/Value/`)
 
-Key methods:
-- `save(ExtraPropertyDefinition $definition): int` — INSERT, returns generated ID
-- `delete(string $entityName, string $moduleName, string $fieldName): void`
-- `deleteByModule(string $moduleName): void` — for module uninstall cleanup
-- `findAll(): ExtraPropertyDefinitionCollection`
-- `findByEntity(string $entityName): ExtraPropertyDefinitionCollection`
-- `findByModule(string $moduleName): ExtraPropertyDefinitionCollection`
+```php
+public function writeAll(
+    string $entityName,
+    string $primaryKeyName,
+    int $entityId,
+    array $entityValues,          // ['storageColumn' => value] for common scope
+    array $langValuesByIdLang,    // [idLang => ['storageColumn' => value]]
+    array $shopValues,            // ['storageColumn' => value] for shop scope
+    ShopConstraint $shopConstraint,
+): void;
 
-### 3.11. Service Configuration
+public function deleteAll(string $entityName, string $primaryKeyName, int $entityId): void;
+```
 
-Located at `src/PrestaShopBundle/Resources/config/services/core/extra_property.yml`:
+`ShopConstraint::allShops()` skips lang and shop-scope writes (caller must iterate shops for broad writes). `deleteAll()` silently skips tables that do not exist yet.
+
+### 3.12. Service Configuration
+
+`src/PrestaShopBundle/Resources/config/services/adapter/extra_property.yml`:
 
 ```yaml
 services:
   _defaults:
+    autowire: true
     public: false
 
-  PrestaShop\PrestaShop\Core\ExtraProperty\Repository\ExtraPropertyDefinitionRepository:
-    arguments:
-      $connection: '@doctrine.dbal.default_connection'
-      $dbPrefix: '%database_prefix%'
+  # Single filesystem cache pool shared by repository (reads) and registry (invalidation).
+  prestashop.extra_property.definition.filesystem_cache:
+    class: Symfony\Component\Cache\Adapter\FilesystemAdapter
+    arguments: ['', 0, '%ps_cache_dir%/extra_property_definition']
 
-  # Registry: base implementation + cache decorator
-  PrestaShop\PrestaShop\Core\ExtraProperty\Registry\ExtraPropertyRegistry:
-    arguments:
-      - '@PrestaShop\PrestaShop\Core\ExtraProperty\Repository\ExtraPropertyDefinitionRepository'
+  # Repository: uncached DBAL implementation + cached read-only decorator
+  PrestaShop\PrestaShop\Core\ExtraProperty\Repository\ExtraPropertyDefinitionRepositoryInterface:
+    alias: 'PrestaShop\PrestaShop\Core\ExtraProperty\Definition\CachedExtraPropertyDefinitionRepository'
+    public: true
 
-  PrestaShop\PrestaShop\Core\ExtraProperty\Registry\CachedExtraPropertyRegistry:
-    arguments:
-      - '@PrestaShop\PrestaShop\Core\ExtraProperty\Registry\ExtraPropertyRegistry'
-      - '@cache.app'
+  PretraShop\PrestaShop\Core\ExtraProperty\Repository\ExtraPropertyDefinitionWriterInterface:
+    alias: 'PrestaShop\PrestaShop\Core\ExtraProperty\Repository\ExtraPropertyDefinitionRepository'
 
-  PrestaShop\PrestaShop\Core\ExtraProperty\Registry\ExtraPropertyRegistryInterface:
-    '@PrestaShop\PrestaShop\Core\ExtraProperty\Registry\CachedExtraPropertyRegistry'
-
-  # Schema manager: base implementation + cache-invalidating decorator
-  PrestaShop\PrestaShop\Core\ExtraProperty\Schema\ExtraPropertySchemaManager:
-    arguments:
-      $connection: '@doctrine.dbal.default_connection'
-      $dbPrefix: '%database_prefix%'
-      $columnMapper: '@PrestaShop\PrestaShop\Core\ExtraProperty\Schema\ColumnDefinitionMapper'
-
-  PrestaShop\PrestaShop\Core\ExtraProperty\Schema\CacheInvalidatingSchemaManager:
-    arguments:
-      - '@PrestaShop\PrestaShop\Core\ExtraProperty\Schema\ExtraPropertySchemaManager'
-      - '@PrestaShop\PrestaShop\Core\ExtraProperty\Registry\CachedExtraPropertyRegistry'
-
+  # Schema manager: raw DDL, no cache decorator
   PrestaShop\PrestaShop\Core\ExtraProperty\Schema\ExtraPropertySchemaManagerInterface:
-    '@PrestaShop\PrestaShop\Core\ExtraProperty\Schema\CacheInvalidatingSchemaManager'
+    alias: 'PrestaShop\PrestaShop\Core\ExtraProperty\Schema\ExtraPropertySchemaManager'
 
-  PrestaShop\PrestaShop\Core\ExtraProperty\Schema\ColumnDefinitionMapper: ~
-
-  PrestaShop\PrestaShop\Core\ExtraProperty\Storage\ExtraPropertyReaderInterface:
-    '@PrestaShop\PrestaShop\Core\ExtraProperty\Storage\ExtraPropertyReader'
-
-  PrestaShop\PrestaShop\Core\ExtraProperty\Storage\ExtraPropertyReader:
-    arguments:
-      $connection: '@doctrine.dbal.default_connection'
-      $dbPrefix: '%database_prefix%'
-      $registry: '@PrestaShop\PrestaShop\Core\ExtraProperty\Registry\ExtraPropertyRegistryInterface'
-
-  PrestaShop\PrestaShop\Core\ExtraProperty\Storage\ExtraPropertyWriterInterface:
-    '@PrestaShop\PrestaShop\Core\ExtraProperty\Storage\ExtraPropertyWriter'
-
-  PrestaShop\PrestaShop\Core\ExtraProperty\Storage\ExtraPropertyWriter:
-    arguments:
-      $connection: '@doctrine.dbal.default_connection'
-      $dbPrefix: '%database_prefix%'
-      $registry: '@PrestaShop\PrestaShop\Core\ExtraProperty\Registry\ExtraPropertyRegistryInterface'
-
-  prestashop.core.extra_property.grid.helper:
-    class: PrestaShop\PrestaShop\Core\ExtraProperty\Grid\ExtraPropertyGridHelper
+  # Registry: pure implementation + cache-invalidating decorator
+  PrestaShop\PrestaShop\Core\ExtraProperty\Registry\ExtraPropertyRegistryInterface:
+    alias: 'PrestaShop\PrestaShop\Core\ExtraProperty\Registry\CachedExtraPropertyRegistry'
     public: true
-    arguments:
-      $registry: '@PrestaShop\PrestaShop\Core\ExtraProperty\Registry\ExtraPropertyRegistryInterface'
-      $dbPrefix: '%database_prefix%'
 
-  prestashop.core.extra_property.form.helper:
-    class: PrestaShop\PrestaShop\Core\ExtraProperty\Form\ExtraPropertyFormHelper
+  # Reader / Writer
+  PrestaShop\PrestaShop\Core\ExtraProperty\Value\ExtraPropertyReaderInterface:
+    alias: 'PrestaShop\PrestaShop\Core\ExtraProperty\Value\ExtraPropertyReader'
     public: true
-    arguments:
-      $registry: '@PrestaShop\PrestaShop\Core\ExtraProperty\Registry\ExtraPropertyRegistryInterface'
-      $reader: '@PrestaShop\PrestaShop\Core\ExtraProperty\Storage\ExtraPropertyReaderInterface'
-      $writer: '@PrestaShop\PrestaShop\Core\ExtraProperty\Storage\ExtraPropertyWriterInterface'
+
+  PrestaShop\PrestaShop\Core\ExtraProperty\Value\ExtraPropertyWriterInterface:
+    alias: 'PrestaShop\PrestaShop\Core\ExtraProperty\Value\ExtraPropertyWriter'
+    public: true
 ```
+
+Grid services: `src/PrestaShopBundle/Resources/config/services/core/grid/grid_extra_properties.yml`
 
 ---
 
-## 4. CQRS Domain Layer (Partial)
+## 4. Module Integration
 
-Only value read/write operations that need API exposure use the CQRS pattern. Registration/unregistration is handled via direct service calls (see [Module Integration](#5-module-integration)).
-
-### 4.1. Directory Structure
-
-```
-src/Core/Domain/ExtraProperty/
-├── Command/
-│   └── UpdateExtraPropertyValuesCommand.php
-├── CommandHandler/
-│   └── UpdateExtraPropertyValuesCommandHandlerInterface.php
-├── Query/
-│   ├── GetExtraPropertyDefinitions.php
-│   └── GetExtraPropertyValues.php
-├── QueryHandler/
-│   ├── GetExtraPropertyDefinitionsHandlerInterface.php
-│   └── GetExtraPropertyValuesHandlerInterface.php
-├── QueryResult/
-│   ├── ExtraPropertyDefinitionInfo.php
-│   └── ExtraPropertyValuesResult.php
-├── ValueObject/
-│   └── ExtraPropertyId.php
-└── Exception/
-    └── ExtraPropertyDomainException.php
-```
-
-Adapter implementations in:
-```
-src/Adapter/ExtraProperty/
-├── CommandHandler/
-│   └── UpdateExtraPropertyValuesCommandHandler.php
-└── QueryHandler/
-    ├── GetExtraPropertyDefinitionsHandler.php
-    └── GetExtraPropertyValuesHandler.php
-```
-
-### 4.2. Commands & Queries
-
-**`UpdateExtraPropertyValuesCommand`**: Takes entity name, entity ID, associative array of `column_name => value`, optional lang ID and shop ID. Used by API write processors and BO form handlers.
-
-**`GetExtraPropertyDefinitions`**: Query to list definitions, filterable by entity name and/or module name. Used by the Admin API to list available extra properties.
-
-**`GetExtraPropertyValues`**: Query to read values for a specific entity instance. Used by the Admin API to include extra properties in entity responses.
-
----
-
-## 5. Module Integration
-
-### 5.1. New Methods on Module Class
+### 4.1. New Methods on Module Class
 
 File: `classes/module/Module.php`
 
-#### `registerExtraProperty()`
-
 ```php
-/**
- * Register an extra property for an entity.
- *
- * @param string $entityName Entity table name (e.g., 'product', 'customer')
- * @param string $fieldName Field name (will be prefixed with module name)
- * @param ExtraPropertyType $type
- * @param ExtraPropertyScope $scope
- * @param ExtraPropertyOptions|null $options Optional configuration DTO
- *
- * @return bool
- */
 public function registerExtraProperty(
     string $entityName,
-    string $fieldName,
-    ExtraPropertyType $type,
-    ExtraPropertyScope $scope = ExtraPropertyScope::Common,
+    string $propertyName,
     ?ExtraPropertyOptions $options = null,
 ): bool
 ```
 
-This method calls core services directly (no CommandBus):
-1. Validates the module is installed (`$this->id` must be set)
-2. Validates column name length: `strlen($this->name . '_' . $fieldName) <= 64`
-3. Creates an `ExtraPropertyDefinition` value object
-4. Calls `ExtraPropertyDefinitionRepository::save()` to persist
-5. Calls `ExtraPropertySchemaManager::ensureTableExists()` + `addColumn()` (cache invalidation is handled by the `CacheInvalidatingSchemaManager` decorator)
-
-#### `unregisterExtraProperty()`
+Resolves `$this->name` as the module name (via `$options->withModuleName($this->name)`) and calls `ExtraPropertyRegistryInterface::register()`.
 
 ```php
-/**
- * Unregister an extra property for an entity.
- *
- * @param string $entityName Entity table name
- * @param string $fieldName Field name (without module prefix)
- *
- * @return bool
- */
-public function unregisterExtraProperty(string $entityName, string $fieldName): bool
+public function unregisterExtraProperty(
+    string $entityName,
+    string $propertyName,
+    ExtraPropertyScope $fieldScope = ExtraPropertyScope::COMMON,
+    bool $dropData = false,
+): bool
 ```
 
-This method:
-1. Calls `ExtraPropertySchemaManager::removeColumn()` (cache invalidation handled by decorator)
-2. Calls `ExtraPropertySchemaManager::dropTableIfEmpty()`
-3. Calls `ExtraPropertyDefinitionRepository::delete()`
+`dropData = true` drops the physical column in addition to deleting the definition row.
 
-#### `unregisterAllExtraProperties()`
+### 4.2. Automatic Cleanup on Uninstall
 
-Called internally during `uninstall()`. Queries the registry for all definitions belonging to `$this->name` and unregisters each one.
+Not yet implemented. Modules are responsible for calling `unregisterExtraProperty()` explicitly in their `uninstall()` method.
 
-### 5.2. Automatic Cleanup on Uninstall
-
-In `Module::uninstall()`, before existing cleanup logic:
+### 4.3. Module Usage Example
 
 ```php
-$this->unregisterAllExtraProperties();
+$this->registerExtraProperty(
+    'product',
+    'video_link',
+    new ExtraPropertyOptions(
+        type: ExtraPropertyType::STRING,
+        scope: ExtraPropertyScope::LANG,
+        labelWording: 'Video link',
+        labelDomain: 'Modules.Extrafieldproduct.Admin',
+        descriptionWording: 'Video URL per language',
+        descriptionDomain: 'Modules.Extrafieldproduct.Admin',
+        displayApi: true,
+        displayForm: true,
+        displayFront: true,
+        associatedGrids: ['product'],
+        validator: 'isUrl',
+    )
+);
 ```
 
-### 5.3. Module Usage Example
+### 4.4. Handling Two Modules on the Same Entity
 
-```php
-class MyModule extends Module
-{
-    public function install()
-    {
-        return parent::install()
-            && $this->registerExtraProperty(
-                'product',
-                'custom_size',
-                ExtraPropertyType::String,
-                ExtraPropertyScope::Common,
-                new ExtraPropertyOptions(size: 64, validate: 'isGenericName'),
-            )
-            && $this->registerExtraProperty(
-                'product',
-                'custom_label',
-                ExtraPropertyType::String,
-                ExtraPropertyScope::Lang,
-                new ExtraPropertyOptions(size: 255),
-            )
-            && $this->registerExtraProperty(
-                'product',
-                'shop_specific_flag',
-                ExtraPropertyType::Bool,
-                ExtraPropertyScope::Shop,
-            )
-            && $this->registerHook('actionProductFormBuilderModifier');
-    }
-
-    public function uninstall()
-    {
-        // Extra properties auto-cleaned by parent::uninstall()
-        return parent::uninstall();
-    }
-}
-```
-
-### 5.4. Handling Two Modules on the Same Entity
-
-When two modules register extra properties on the same entity (e.g., `product`), they share the same `product_extra` table but have distinct column names due to the `{module_name}_` prefix:
-
-```
-product_extra table:
-| id_product | moduleA_custom_size | moduleB_is_organic |
-|------------|---------------------|--------------------|
-| 1          | "XL"                | 1                  |
-| 2          | "M"                 | 0                  |
-```
-
-Each module only reads/writes its own columns. Uninstalling one module removes only its columns.
+Modules share the same `{entity}_extra` table but have distinct column names due to the `{module_name}_` prefix. Uninstalling one module removes only its columns.
 
 ---
 
-## 6. ObjectModel Integration (Front-Office)
+## 5. ObjectModel Integration (Front-Office)
 
-### 6.1. ExtraPropertiesLazyArray
+### 5.1. ExtraPropertiesLazyArray
 
-A dedicated `ExtraPropertiesLazyArray` class (in `src/Core/ExtraProperty/`) extends `AbstractLazyArray`. It wraps extra property access so that values are loaded from DB only on first access via `ArrayAccess` (`$object->extra_properties['my_field']`).
+Located in `src/Core/ExtraProperty/Value/ExtraPropertiesLazyArray.php`. Not an `AbstractLazyArray` subclass — it is a collaborator assigned to the `$extraPropertiesLazyArray` protected property on `AbstractLazyArray`. `AbstractLazyArray::getExtraProperties()` delegates to `$extraPropertiesLazyArray->getValues()`.
+
+Private constructor; built exclusively via two static factories:
 
 ```php
-namespace PrestaShop\PrestaShop\Core\ExtraProperty;
+/** For a loaded ObjectModel instance (e.g. Order). No-op when $object->id <= 0. */
+public static function fromObjectModel(ObjectModel $object): self;
 
-use PrestaShop\PrestaShop\Adapter\Presenter\AbstractLazyArray;
-
-class ExtraPropertiesLazyArray extends AbstractLazyArray
-{
-    private bool $loaded = false;
-
-    public function __construct(
-        private readonly string $entityName,
-        private readonly int $entityId,
-        private readonly ?int $langId,
-        private readonly ?int $shopId,
-    ) {}
-
-    public function offsetGet(mixed $offset): mixed
-    {
-        $this->loadIfNeeded();
-        return parent::offsetGet($offset);
-    }
-
-    public function offsetExists(mixed $offset): bool
-    {
-        $this->loadIfNeeded();
-        return parent::offsetExists($offset);
-    }
-
-    private function loadIfNeeded(): void
-    {
-        if ($this->loaded) {
-            return;
-        }
-        $this->loaded = true;
-
-        $reader = ServiceLocator::get(ExtraPropertyReaderInterface::class);
-        $values = $reader->getExtraProperties(
-            $this->entityName,
-            $this->entityId,
-            $this->langId,
-            $this->shopId
-        );
-        $this->appendArray($values);
-    }
-
-    // ... methods to set values in memory for persistence
-}
+/** For array-based data (e.g. product from presenter): resolves PK from ObjectModel static def. */
+public static function fromObjectModelClass(string $objectModelClass, int $entityId): self;
 ```
 
-### 6.2. ObjectModel Integration
+Both factories resolve `ExtraPropertyReaderInterface` and `ExtraPropertyDefinitionRepositoryInterface` via `ContainerFinder`.
+
+`getValues()`:
+- Returns `[]` immediately when provider is null (invalid/unresolvable state or id = 0)
+- Calls `repository->getDefinitionCollection()->filterForFrontOffice()` — skips DB read when no FO fields are registered
+- Filters the reader result to only fields in the FO whitelist (`display_front = true`)
+- Returns: `['module_key' => ['field_name' => value]]`
+
+**LazyArrays that expose `extra_properties`** (via `$this->extraPropertiesLazyArray` assignment):
+- `ProductLazyArray`
+- `CategoryLazyArray`, `SupplierLazyArray`, `ManufacturerLazyArray`, `StoreLazyArray`
+- `OrderLazyArray`, `OrderDetailLazyArray`, `OrderReturnLazyArray`
+- `CartLazyArray`
+
+### 5.2. ObjectModel Integration
 
 File: `classes/ObjectModel.php`
 
-```php
-/** @var ExtraPropertiesLazyArray Extra properties with lazy-loading from _extra tables */
-public $extra_properties;
-```
+ObjectModel holds a single protected field `$extra_properties` typed as `?ExtraPropertiesBag`. Accessed from outside the class via `__get('extra_properties')`, which initializes the bag on first call.
 
-The `extra_properties` field is initialized in the ObjectModel constructor (after entity data is loaded) as an `ExtraPropertiesLazyArray` instance. This allows transparent access:
+**`ExtraPropertiesBag`** (`src/Core/ExtraProperty/ExtraPropertiesBag.php`): lazy-loading grouped bag implementing `ArrayAccess`, `IteratorAggregate`, and `JsonSerializable`. Keys are module names (`'mymodule'`, `'_core'`); values are `ModuleFieldsBag` instances.
 
-```php
-// Accessing a value triggers lazy-loading automatically
-$value = $product->extra_properties['mymodule_custom_size'];
-
-// Iteration also triggers loading
-foreach ($product->extra_properties as $key => $value) { ... }
-
-// JSON serialization loads everything
-json_encode($product->extra_properties);
-```
-
-Additional convenience methods on ObjectModel:
+**`ModuleFieldsBag`** (`src/Core/ExtraProperty/ModuleFieldsBag.php`): per-module `ArrayAccess` bag. Keys are field names; values are scalars (or `[id_lang => value]` arrays for lang-scoped fields). Tracks its own dirty fields and computes storage column names on `getModifiedValues()`.
 
 ```php
-/**
- * Get all extra properties (triggers lazy-load).
- *
- * @return array Associative array of column_name => value
- */
-public function getExtraProperties(): array
-
-/**
- * Get a single extra property value.
- *
- * @param string $columnName The full column name (e.g., 'mymodule_custom_size')
- *
- * @return mixed|null
- */
-public function getExtraProperty(string $columnName): mixed
-
-/**
- * Set extra property values in memory. Persisted on add()/update().
- *
- * @param array $values Associative array of column_name => value
- */
-public function setExtraProperties(array $values): void
+$product->extra_properties['mymodule']['video_link']           // read (grouped)
+$product->extra_properties['mymodule']['video_link'] = '...'   // write + mark dirty
 ```
 
-### 6.3. Lazy Loading
+`offsetGet()` on `ExtraPropertiesBag` auto-creates an empty `ModuleFieldsBag` for unknown keys, which makes chained writes work without a prior load. `getModifiedValues()` on the parent bag aggregates flat `[storageColumnName => value]` maps from all module bags.
 
-Extra properties are NOT loaded in the ObjectModel constructor. The `ExtraPropertiesLazyArray` only queries the DB on first access (e.g., `$object->extra_properties['field']`, iteration, or `json_encode`). If no extra properties are registered for the entity (checked via `ExtraPropertyRegistry::hasExtraProperties()`), an empty array is returned immediately without any DB query.
+Persistence via `persistExtraProperties()` (called from `add()`/`update()` after `actionObject*After` hooks): iterates definitions to compute scope routing, then delegates to `ExtraPropertyWriterInterface::writeAll()` with `ShopConstraint` from `Context::getContext()->getShopConstraint()`. Multi-shop persistence iterates `$this->id_shop_list` for shop-scoped fields.
 
-### 6.4. Automatic Persistence
-
-In the `add()` method, after the `actionObject*AddAfter` hook, the `ExtraPropertiesLazyArray` is checked for any values that have been set in memory and persists them:
-
-```php
-if ($this->extra_properties->hasModifiedValues()) {
-    $writer = ServiceLocator::get(ExtraPropertyWriterInterface::class);
-    $writer->saveExtraProperties(
-        $this->def['table'],
-        (int) $this->id,
-        $this->extra_properties->getModifiedValues(),
-        $this->id_lang,
-        $this->id_shop
-    );
-}
-```
-
-Same pattern in `update()`.
-
-In `delete()`:
-```php
-$writer = ServiceLocator::get(ExtraPropertyWriterInterface::class);
-$writer->deleteExtraProperties($this->def['table'], (int) $this->id);
-```
-
-### 6.5. Front-Office Template Access
-
-Since `extra_properties` is a public `ExtraPropertiesLazyArray` on any ObjectModel, it is automatically available in FO templates without any module-specific hook:
+### 5.3. Front-Office Template Access
 
 **In Smarty templates** (via presenter):
+
 ```smarty
-{$product.extra_properties.mymodule_custom_size}
+{$product.extra_properties.ps_extrafield_product.video_link|default:''}
+{$category.extra_properties.ps_extrafield_category.theme_color|default:''}
 ```
 
-**In PHP** (any ObjectModel):
-```php
-$product->extra_properties['mymodule_custom_size'];
-$customer->extra_properties['mymodule_vip_level'];
-```
-
-Modules can also use the `actionPresentProduct` hook to flatten extra properties into the root presenter array if needed:
+**On ObjectModel directly** (grouped ArrayAccess):
 
 ```php
-public function hookActionPresentProduct(array $params)
-{
-    $presentedProduct = $params['presentedProduct'];
-    $presentedProduct->appendArray(
-        $params['product']->getExtraProperties()
-    );
-}
-```
-
-### 6.5. Fixtures in Example Module
-
-Since BO editing is not available in Phase 3, the example module should automatically insert fixture data for testing:
-
-```php
-public function install()
-{
-    // ... register extra properties ...
-
-    // Insert fixtures for testing
-    $writer = $this->get(ExtraPropertyWriterInterface::class);
-    $writer->saveExtraProperties('product', 1, [
-        'mymodule_custom_size' => 'XL',
-    ]);
-
-    return true;
-}
+$product->extra_properties['mymodule']['video_link'];
+$product->extra_properties['mymodule']['video_link'] = 'https://...';
 ```
 
 ---
 
-## 7. Admin API Integration
+## 6. Admin API Integration
 
-### 7.1. Strategy
+### 6.1. Strategy
 
-Extra properties are exposed as an `extraProperties` sub-object in entity API responses. This clearly distinguishes native fields from extra ones and avoids naming conflicts.
-
-Example API response:
+Extra properties appear as an `extraProperties` sub-object in entity API responses, grouped by module name. Only properties with `display_api = 1` are included.
 
 ```json
 {
   "productId": 1,
   "name": "T-shirt",
-  "price": "19.99",
   "extraProperties": {
-    "mymodule_custom_size": "XL",
-    "mymodule_custom_label": "Limited Edition",
-    "othermodule_is_organic": true
+    "mymodule": { "custom_size": "XL" },
+    "_core": { "internal_code": "ABC" }
   }
 }
 ```
 
-### 7.2. Read Operations
+### 6.2. Implementation
 
-A custom API Platform normalizer (or provider decorator) intercepts entity responses and appends extra property values.
+`ExtraPropertiesApiService` (`src/PrestaShopBundle/ApiPlatform/ExtraProperties/`) is called from `CQRSApiSerializer` during `normalize()` and `denormalize()`.
 
-**Visibility control**: Only properties with `api_visible = true` in the definition are included by default.
-
-**GET parameter filtering**: API consumers can request specific fields:
-```
-GET /api/products/1?extraProperties[]=mymodule_custom_size&extraProperties[]=mymodule_custom_label
-```
-
-This is configurable per extra property definition — a property can be set to always appear or only when explicitly requested.
-
-### 7.3. Write Operations
-
-A processor decorator intercepts write requests, extracts the `extraProperties` sub-object, and dispatches `UpdateExtraPropertyValuesCommand`:
-
-```
-PATCH /api/products/1
-{
-  "extraProperties": {
-    "mymodule_custom_size": "M"
-  }
-}
-```
-
-### 7.4. API Resource Mapping
-
-The definition table allows specifying a custom API field name via mapping. For example, `mymodule_custom_size` can be exposed as `customSize` in the API:
-
-```php
-$this->registerExtraProperty('product', 'custom_size', ExtraPropertyType::String, ExtraPropertyScope::Common,
-    new ExtraPropertyOptions(apiMapping: 'customSize'),
-);
-```
-
-If no mapping is provided, the column name is used as-is.
-
-### 7.5. Dedicated Management Endpoints
-
-For listing and managing extra property definitions:
-
-```
-GET    /api/extra-property-definitions                  # List all definitions
-GET    /api/extra-property-definitions/{entity}          # List by entity
-```
-
-These use the CQRS `GetExtraPropertyDefinitions` query.
+Responsibilities:
+- **Read**: calls `ExtraPropertyReaderInterface::getExtraProperties()` with `ShopConstraint`; converts `id_lang` → locale strings for the response
+- **Write**: validates payload, dispatches write via `ExtraPropertyWriterInterface::writeAll()`
+- **Validation**: checks submitted field names against registry definitions filtered to `display_api = 1`
 
 ---
 
-## 8. Back-Office Form Integration
+## 7. Back-Office Form Integration
+
+### 7.1. Strategy
+
+`ExtraPropertiesFormBuilderModifier` adds extra property fields to BO entity forms. It is injected into `FormHandler` and called directly — no hook required. `ExtraPropertiesFormDataPersister` is injected into `FormHandler` for persistence.
+
+- `ExtraPropertiesFormBuilderModifier::apply()`: calls `repository->getDefinitionCollection($entityName)->filterByForm()` directly; loads existing values via `ExtraPropertyReaderInterface` with `null` langId (all langs) and `ShopContext::getShopConstraint()`
+- `ExtraPropertiesFormDataPersister`: calls `ExtraPropertyWriterInterface::writeAll()` directly
+
+### 7.2. Placement Logic
+
+- `form_position` empty → fields added to a dedicated `extra_fields.extra_properties` section (created if missing). On simple forms without tabs, fields are injected at root level instead.
+- `form_position` set → must point to an already-existing sub-builder (strict dot-path resolution, no silent creation).
+- Optional `:before`/`:after` suffix → relative placement via `FormBuilderModifier::addBefore()`/`addAfter()`. Example: `combination_details.reference:before` inserts the field just before the `reference` field inside the `combination_details` sub-builder.
+
+### 7.3. Type Mapping (ExtraPropertyType → Symfony FormType)
+
+If `form_field_type` is set in the definition, it is used directly. Otherwise:
+
+| ExtraPropertyType | Symfony Form Type |
+|---|---|
+| `INT` | `IntegerType` |
+| `BOOL` | `CheckboxType` |
+| `STRING` | `TextType` (default) |
+| `FLOAT` | `NumberType` |
+| `DATE` | `DateTimeType` |
+| `HTML` | `FormattedTextareaType` |
+| `JSON` | `TextareaType` |
+| `CHOICE` | `ChoiceType` |
+
+For `lang` fields, the form type is wrapped in `TranslatableType`.
+
+### 7.4. i18n Labels
+
+Labels and descriptions use `label_wording` + `label_domain` stored in the registry, resolved at runtime via the Symfony translator.
+
+`label_wording` is **required** when `display_form = true` or `associated_grids` is non-empty. `ExtraPropertyRegistry::register()` returns `false` (with a logged error) if this constraint is violated.
+
+---
+
+## 8. Grid Integration
 
 ### 8.1. Strategy
 
-Extra property fields are added to BO entity forms via the existing hook system (`action{FormName}FormBuilderModifier`). A helper service (`ExtraPropertyFormHelper`) simplifies adding the correct Symfony form types.
+`ExtraPropertiesGridDefinitionModifier` adds columns and filters to BO grids. It is injected into `DoctrineGridDataFactory`. `ExtraPropertiesGridQueryBuilderModifier` adds LEFT JOINs.
 
-### 8.2. ExtraPropertyFormHelper
+`filterByGrid(string $gridId)` selects only definitions whose `associated_grids` JSON array contains an entry whose `gridId` component matches — via `ExtraPropertyDefinitionInfo::getGridEntry($gridId)` (parses each entry with `ExtraPropertyNaming::parseGridEntry()`). `ExtraPropertyDefinitionRepositoryInterface::getDefinitionCollectionByGridId($gridId)` queries the DB directly with `JSON_SEARCH` for cross-entity lookups. JSON fields are skipped (no meaningful grid representation).
 
-Located at `src/Core/ExtraProperty/Form/ExtraPropertyFormHelper.php`.
-
-Key methods:
-
-```php
-/**
- * Add extra property fields to a form builder.
- * Automatically maps ExtraPropertyType to Symfony form types.
- */
-public function addToFormBuilder(
-    FormBuilderInterface $formBuilder,
-    string $entityName,
-    ?string $moduleName = null,  // null = all modules
-    ?string $afterField = null   // position control
-): void;
-
-/**
- * Get form data for extra properties (for DataProvider hooks).
- */
-public function getFormData(
-    string $entityName,
-    int $entityId,
-    ?int $langId,
-    ?int $shopId
-): array;
-
-/**
- * Save form data for extra properties (for form handler hooks).
- */
-public function handleFormData(
-    string $entityName,
-    int $entityId,
-    array $formData,
-    ?int $langId,
-    ?int $shopId
-): void;
-```
-
-### 8.3. Type Mapping (ExtraPropertyType → Symfony FormType)
-
-| ExtraPropertyType | Symfony Form Type | Notes |
-|---|---|---|
-| `Int` | `IntegerType` | |
-| `Bool` | `SwitchType` | PrestaShop's custom switch form type |
-| `String` | `TextType` | |
-| `Float` | `NumberType` | `scale` option set from definition |
-| `Date` | `DateTimePickerType` | PrestaShop's custom date picker |
-| `Html` | `FormattedTextareaType` | PrestaShop's TinyMCE textarea |
-| `Json` | `TextareaType` | |
-| `Choice` | `ChoiceType` | `choices` from definition |
-
-For `Lang` fields, the form type is wrapped in `TranslatableType`.
-
-### 8.4. Basic Integration (via form_rest)
-
-Fields added via `FormBuilderModifier` hooks are automatically rendered by `form_rest()` or `form_end()` calls in Twig templates. This means extra properties appear at the end of the form by default.
-
-### 8.5. Module Usage in Form Hooks
-
-```php
-public function hookActionProductFormBuilderModifier(array $params)
-{
-    $formHelper = $this->get('prestashop.core.extra_property.form.helper');
-    $formHelper->addToFormBuilder($params['form_builder'], 'product', $this->name);
-
-    if (isset($params['id'])) {
-        $data = $formHelper->getFormData('product', $params['id'], $langId, $shopId);
-        $params['data'] = array_merge($params['data'], $data);
-    }
-}
-
-public function hookActionAfterUpdateProductFormHandler(array $params)
-{
-    $formHelper = $this->get('prestashop.core.extra_property.form.helper');
-    $formHelper->handleFormData(
-        'product',
-        $params['id'],
-        $params['form_data'],
-        $langId,
-        $shopId
-    );
-}
-```
-
-### 8.6. Advanced Positioning (Phase 8)
-
-For placing fields at specific positions rather than at the end, the definition can include form display metadata:
-
-```php
-$this->registerExtraProperty('product', 'custom_size', ExtraPropertyType::String, ExtraPropertyScope::Common,
-    new ExtraPropertyOptions(
-        formPosition: 'details.references',
-        formType: CustomSizeType::class,
-    ),
-);
-```
-
-The `ExtraPropertyFormHelper` uses `FormBuilderModifier::addAfter()` to insert the field at the specified position.
-
----
-
-## 9. Grid Integration
-
-### 9.1. Strategy
-
-Modules add extra property columns to BO grids via the existing hook system. A helper service simplifies the process.
-
-### 9.2. ExtraPropertyGridHelper
-
-Located at `src/Core/ExtraProperty/Grid/ExtraPropertyGridHelper.php`.
-
-Key methods:
-
-```php
-/**
- * Add extra property columns and filters to a grid definition.
- */
-public function addToGridDefinition(
-    GridDefinition $definition,
-    string $entityName,
-    ?string $moduleName = null,  // null = all modules
-    ?int $position = null        // column position
-): void;
-
-/**
- * Add LEFT JOINs for extra property tables to query builders.
- * Handles sorting and filtering.
- */
-public function addToQueryBuilder(
-    QueryBuilder $searchQueryBuilder,
-    QueryBuilder $countQueryBuilder,
-    string $entityName,
-    string $entityAlias,     // e.g., 'p' for product
-    string $primaryKey,      // e.g., 'id_product'
-    SearchCriteriaInterface $searchCriteria
-): void;
-```
-
-### 9.3. Query Builder Modification
-
-The grid helper adds LEFT JOINs to the existing search query:
+### 8.2. Query Builder Modification
 
 ```sql
-SELECT p.*, pe.mymodule_custom_size
+SELECT p.*, extra.mymodule_custom_size AS extra_common_mymodule_custom_size
 FROM ps_product p
-LEFT JOIN ps_product_extra pe ON pe.id_product = p.id_product
-WHERE ...
-ORDER BY pe.mymodule_custom_size ASC
+LEFT JOIN ps_product_extra extra ON extra.id_product = p.id_product
 ```
 
-This approach:
-- Fetches extra properties in the same query (no N+1)
-- Supports sorting via `ORDER BY`
-- Supports filtering via `WHERE` clauses
-- Does not break pagination
+SELECT aliases follow `ExtraPropertyNaming::formFieldName()`: `extra_{scope}_{module}_{field}`.
 
-### 9.4. Column Type Mapping
+### 8.3. Column Type Mapping
 
 | ExtraPropertyType | Grid Column Type |
 |---|---|
-| `Int`, `Float` | `DataColumn` |
-| `Bool` | `ToggleColumn` |
-| `String`, `Html` | `DataColumn` |
-| `Date` | `DateTimeColumn` |
-| `Choice` | `DataColumn` |
-| `Json` | Not displayed in grid |
-
-### 9.5. Module Usage in Grid Hooks
-
-```php
-public function hookActionProductGridDefinitionModifier(array $params)
-{
-    $gridHelper = $this->get('prestashop.core.extra_property.grid.helper');
-    $gridHelper->addToGridDefinition(
-        $params['definition'],
-        'product',
-        $this->name,
-        5  // position after 5th column
-    );
-}
-
-public function hookActionProductGridQueryBuilderModifier(array $params)
-{
-    $gridHelper = $this->get('prestashop.core.extra_property.grid.helper');
-    $gridHelper->addToQueryBuilder(
-        $params['search_query_builder'],
-        $params['count_query_builder'],
-        'product',
-        'p',
-        'id_product',
-        $params['search_criteria']
-    );
-}
-```
+| `INT`, `FLOAT` | `DataColumn` |
+| `BOOL` | `ToggleColumn` (uses `admin_common_extra_properties_toggle` route) |
+| `STRING`, `HTML`, `CHOICE` | `DataColumn` |
+| `DATE` | `DateTimeColumn` |
+| `JSON` | Not displayed in grid |
 
 ---
 
-## 10. Supported Types
+## 9. Supported Types
 
-### Phase 2 (Initial types)
-
-| Type | Constant | ObjectModel equiv. | Description |
-|------|----------|---------------------|-------------|
-| Boolean | `Bool` | `ObjectModel::TYPE_BOOL` | true/false, stored as `tinyint(1)` |
-| Integer | `Int` | `ObjectModel::TYPE_INT` | Whole numbers |
-| String | `String` | `ObjectModel::TYPE_STRING` | Text up to `size` characters |
-
-### Phase 7 (Additional types)
-
-| Type | Constant | Description |
-|------|----------|-------------|
-| Float | `Float` | Decimal numbers, stored as `decimal(20,6)` |
-| DateTime | `Date` | Date and time values |
-| Choice | `Choice` | Enum-like, configured with `choices` array (similar to Symfony `ChoiceType`) |
-| JSON | `Json` | Arbitrary JSON data, auto `json_encode`/`json_decode` on read/write |
-
-### HTML type
-
-| Type | Constant | Description |
-|------|----------|-------------|
-| HTML | `Html` | Rich text content, purified via `Tools::purifyHTML()` |
+| Type | Constant | SQL column | Notes |
+|------|----------|------------|-------|
+| Boolean | `ExtraPropertyType::BOOL` | `tinyint(1)` | |
+| Integer | `ExtraPropertyType::INT` | `int(10)` | |
+| String | `ExtraPropertyType::STRING` | `varchar({size})` | size default: 255 |
+| Float | `ExtraPropertyType::FLOAT` | `decimal(20,6)` | |
+| DateTime | `ExtraPropertyType::DATE` | `datetime` | |
+| Choice | `ExtraPropertyType::CHOICE` | `ENUM(...)` | values from `enumValues` |
+| JSON | `ExtraPropertyType::JSON` | `text` | not shown in grid |
+| HTML | `ExtraPropertyType::HTML` | `text` | rich text, purified |
 
 ---
 
-## 11. Performance Considerations
+## 10. Performance Considerations
 
-1. **Registry caching**: The `ExtraPropertyRegistry` uses Symfony's `cache.app` pool. Cache is invalidated only when definitions change (register/unregister).
-
-2. **Lazy loading in ObjectModel**: Extra properties are NOT loaded in the constructor. They are loaded on first `getExtraProperties()` / `getExtraProperty()` call. Entities that never access extra properties incur zero overhead.
-
-3. **No-op when unused**: The reader checks `ExtraPropertyRegistry::hasExtraProperties()` first. If no extra properties exist for an entity, an empty array is returned immediately without DB query.
-
-4. **Bulk reading in grids**: The `ExtraPropertyGridHelper` adds LEFT JOINs to existing grid queries, meaning extra properties are fetched alongside main entity data in a single query — no N+1 problem.
-
-5. **Column-based storage**: Unlike WordPress-style meta tables (one row per meta value), extra properties are stored as columns. This enables:
-   - SQL indexing and constraints
-   - No row multiplication on large datasets
-   - Reduced JOINs
-   - Strong typing at database level
-
-6. **Optional column indexing**: For extra properties used as grid filters, the schema manager can optionally add an index:
-   ```sql
-   ALTER TABLE ... ADD INDEX idx_{column_name} ({column_name});
-   ```
+1. **Definition caching**: `CachedExtraPropertyDefinitionRepository` uses a `FilesystemAdapter` pool. Cache is invalidated by `CachedExtraPropertyRegistry` after any `register()` or `unregister()` call.
+2. **Lazy loading in ObjectModel**: Extra properties are NOT loaded on object construction. They are loaded on first `extra_properties` access.
+3. **No-op when unused**: Reader checks definitions first; returns `[]` immediately without DB query when none exist.
+4. **FO whitelist pre-check**: `ExtraPropertiesLazyArray::getValues()` calls `filterForFrontOffice()` before querying values — skips the reader entirely when no FO fields are registered.
+5. **Bulk reading in grids**: `ExtraPropertiesGridQueryBuilderModifier` adds LEFT JOINs to existing grid queries — no N+1 problem.
+6. **Column-based storage**: Unlike EAV meta tables, extra properties are stored as columns — enables SQL indexing, no row multiplication.
 
 ---
 
-## 12. Conflict Handling
+## 11. Conflict Handling
 
-1. **Column name uniqueness**: The column name `{module_name}_{field_name}` is enforced unique per entity via the DB unique key `entity_module_field`. Two different modules cannot collide because their module names are different.
-
-2. **Module name uniqueness**: Module names are guaranteed unique in the `ps_module` table.
-
-3. **Column name length**: Enforced to be <= 64 characters. `registerExtraProperty()` throws `ExtraPropertyConflictException` if exceeded.
-
-4. **MariaDB limits**: ~1000 columns per table (65 KB row size limit). In practice, this allows hundreds of extra properties per entity.
-
-5. **Type changes**: A module must unregister and re-register to change a field's type. `registerExtraProperty()` checks for existing definitions and throws `ExtraPropertyConflictException` if one already exists with different parameters.
+1. **Column name uniqueness**: `{module_name}_{property_name}` is unique per `(entity_name, module_name, property_name, scope)` via DB unique key.
+2. **Core fields**: `module_name IS NULL` → column name = `{property_name}` (no prefix).
+3. **Column name length**: enforced ≤ 64 characters; `register()` returns `false` if exceeded.
+4. **Type/size immutability**: `ExtraPropertyRegistry::register()` refuses to change `type`, `size`, `scope`, or `defaultValue` on already-registered definitions to prevent destructive ALTER TABLE.
 
 ---
 
-## 13. Backward Compatibility
-
-1. **No core table modifications**: All extra properties are stored in separate `_extra` tables.
-
-2. **ObjectModel is extended, not broken**: New methods (`getExtraProperties()`, `setExtraProperties()`) are additive. Existing code is completely unaffected.
-
-3. **Module opt-in**: Extra properties only exist when a module registers them. Zero overhead for shops without modules using this feature.
-
-4. **API opt-in**: The `extraProperties` field in API responses is `null` by default and only populated when relevant.
-
-5. **Standard hook integration**: Grid and form integration uses existing, stable hook mechanisms.
-
----
-
-## 14. Phased Implementation Plan
-
-### Phase 1 — POC: Validate DB Structure
-
-**Goal**: Prove the dynamic table/column approach works at scale.
-
-**Deliverables**:
-- `ExtraPropertyType`, `ExtraPropertyScope` constants
-- `ExtraPropertyDefinition` value object
-- `ExtraPropertyDefinitionCollection`
-- `ColumnDefinitionMapper`
-- `ExtraPropertySchemaManager` (create/alter/drop tables)
-- `ExtraPropertyDefinitionRepository` (CRUD for definitions)
-- All exception classes
-- `ps_extra_property_definition` table in `install-dev/data/db_structure.sql`
-- Integration tests: register fields, verify tables/columns, insert test data, query performance
-
-**Files**:
-- `src/Core/ExtraProperty/ExtraPropertyType.php`
-- `src/Core/ExtraProperty/ExtraPropertyScope.php`
-- `src/Core/ExtraProperty/ExtraPropertyDefinition.php`
-- `src/Core/ExtraProperty/ExtraPropertyDefinitionCollection.php`
-- `src/Core/ExtraProperty/Schema/ColumnDefinitionMapper.php`
-- `src/Core/ExtraProperty/Schema/ExtraPropertySchemaManagerInterface.php`
-- `src/Core/ExtraProperty/Schema/ExtraPropertySchemaManager.php`
-- `src/Core/ExtraProperty/Repository/ExtraPropertyDefinitionRepository.php`
-- `src/Core/ExtraProperty/Exception/*.php`
-- `install-dev/data/db_structure.sql` (modified)
-
----
-
-### Phase 2 — Module Methods + Example Module
-
-**Goal**: Modules can register/unregister extra properties. Two example modules demonstrate conflict-free coexistence.
-
-**Deliverables**:
-- `ExtraPropertyRegistry` service (loads and caches definitions)
-- `Module::registerExtraProperty()`, `Module::unregisterExtraProperty()`, `Module::unregisterAllExtraProperties()`
-- Cleanup in `Module::uninstall()`
-- Service configuration YAML
-- **Example module A** (`ps_extraproperty_example_a`): registers `custom_size` (string), `is_custom` (bool), `custom_weight` (int) on `product`
-- **Example module B** (`ps_extraproperty_example_b`): registers `is_organic` (bool), `organic_cert` (string) on `product`
-- Unit tests for registry, integration tests for module install/uninstall
-
-**Files**:
-- `src/Core/ExtraProperty/Registry/ExtraPropertyRegistryInterface.php`
-- `src/Core/ExtraProperty/Registry/ExtraPropertyRegistry.php`
-- `src/PrestaShopBundle/Resources/config/services/core/extra_property.yml`
-- `classes/module/Module.php` (modified)
-- `modules/ps_extraproperty_example_a/` (new module)
-- `modules/ps_extraproperty_example_b/` (new module)
-
----
-
-### Phase 3 — FO Integration (ObjectModel)
-
-**Goal**: Extra properties are readable/writable via ObjectModel and displayable in FO.
-
-**Deliverables**:
-- `ExtraPropertyReader` and `ExtraPropertyWriter` services
-- `ObjectModel::getExtraProperties()`, `getExtraProperty()`, `setExtraProperties()`
-- Auto-save in `ObjectModel::add()` and `update()`
-- Auto-delete in `ObjectModel::delete()`
-- FO display via hook (example module inserts fixture data and displays via `actionPresentProduct`)
-- Unit tests for reader/writer, integration tests for ObjectModel lifecycle
-
-**Files**:
-- `src/Core/ExtraProperty/Storage/ExtraPropertyReaderInterface.php`
-- `src/Core/ExtraProperty/Storage/ExtraPropertyReader.php`
-- `src/Core/ExtraProperty/Storage/ExtraPropertyWriterInterface.php`
-- `src/Core/ExtraProperty/Storage/ExtraPropertyWriter.php`
-- `classes/ObjectModel.php` (modified)
-- Example modules updated with fixtures and FO hooks
-
----
-
-### Phase 4 — Admin API Integration
-
-**Goal**: Extra properties are readable and writable via the Admin API.
-
-**Deliverables**:
-- CQRS commands/queries for value read/write and definition listing
-- API Platform normalizer/decorator for `extraProperties` sub-object
-- GET parameter filtering support
-- Dedicated endpoints for listing definitions
-- Integration tests for API read/write
-
-**Files**:
-- `src/Core/Domain/ExtraProperty/Command/UpdateExtraPropertyValuesCommand.php`
-- `src/Core/Domain/ExtraProperty/Query/GetExtraPropertyDefinitions.php`
-- `src/Core/Domain/ExtraProperty/Query/GetExtraPropertyValues.php`
-- Adapter handlers in `src/Adapter/ExtraProperty/`
-- API normalizer/decorator in `src/PrestaShopBundle/ApiPlatform/`
-- Service configuration for CQRS handlers
-
----
-
-### Phase 5 — BO Form Integration (Basic)
-
-**Goal**: Extra properties appear in BO entity edit forms and are saved correctly.
-
-**Deliverables**:
-- `ExtraPropertyFormHelper` service
-- Automatic type mapping (ExtraPropertyType → Symfony FormType)
-- `TranslatableType` wrapping for `Lang` fields
-- Fields rendered via `form_rest` at the end of forms
-- Example modules updated with form hooks
-
-**Files**:
-- `src/Core/ExtraProperty/Form/ExtraPropertyFormHelper.php`
-- Example modules updated
-
----
-
-### Phase 6 — Grid Integration
-
-**Goal**: Extra properties appear as sortable/filterable columns in BO list grids.
-
-**Deliverables**:
-- `ExtraPropertyGridHelper` service
-- LEFT JOIN-based query modification
-- Column position control
-- Sorting and filtering support
-- Example modules updated with grid hooks
-
-**Files**:
-- `src/Core/ExtraProperty/Grid/ExtraPropertyGridHelper.php`
-- Example modules updated
-
----
-
-### Phase 7 — Additional Types
-
-**Goal**: Support float, datetime, choice/enum, JSON types.
-
-**Deliverables**:
-- Extended `ExtraPropertyType` enum with `Float`, `Date`, `Choice`, `Json` cases
-- `ColumnDefinitionMapper` updated with new SQL mappings
-- `ExtraPropertyFormHelper` updated with new form type mappings
-- `ExtraPropertyGridHelper` updated with new column type mappings
-- JSON auto-encode/decode in reader/writer
-- Choice type validation against allowed values
-- Example modules updated with all types
-
----
-
-### Phase 8 — Advanced BO Integration
-
-**Goal**: Custom form types and field positioning.
-
-**Deliverables**:
-- Support for custom Symfony form type class in definition
-- `form_position` option for propertyPath-based placement
-- Custom Twig form themes for extra property fields
-- Extended definition options (`form_type`, `form_position`, `form_options`)
-
----
-
-### Phase 9 — Native BO Module for No-Code Management
-
-**Goal**: Administrators can create and manage extra properties from the BO without writing code.
-
-**Deliverables**:
-- Native module (`ps_extraproperty` or similar)
-- Admin controller: list, create, edit, delete extra property definitions
-- UI for configuring type, scope, validation, form display, API visibility
-- Import/export of definitions
-- Hooks integration for extensibility
-
----
-
-## 15. Testing Strategy
+## 12. Testing Strategy
 
 ### Unit Tests
-- `ExtraPropertyDefinition` value object validation
-- `ColumnDefinitionMapper` type-to-SQL mapping
-- `ExtraPropertyRegistry` caching behavior
-- `ExtraPropertyFormHelper` type-to-form mapping
-- `ExtraPropertyGridHelper` column/filter generation
+
+- `ExtraPropertyNaming` conventions (`tests/Unit/Core/ExtraProperty/ExtraPropertyNamingTest.php`)
+- `ColumnDefinitionMapper` type-to-SQL mapping (`tests/Unit/Core/ExtraProperty/Schema/ColumnDefinitionMapperTest.php`)
+- `ExtraPropertyDefinitionCollection` filter methods
+- `ExtraPropertyScopeGrouper` grouping logic
 
 ### Integration Tests
-- Full lifecycle: register → create entity with extras → read → update → delete → unregister
-- Multi-module coexistence on same entity
-- Module uninstall cleanup
-- Schema manager table/column creation and removal
-- ObjectModel `add()`/`update()`/`delete()` with extra properties
 
-### Functional Tests (via Behat or similar)
+- Full lifecycle: register → create entity with extras → read → update → unregister
+- Multi-module coexistence on same entity
+- Schema manager table/column creation and removal
+- ObjectModel `add()`/`update()` with extra properties
+
+### Functional Tests
+
 - Admin API CRUD with extra properties
 - BO form display and submission
 - Grid display, sorting, filtering
-- FO display via presenter hooks
+- FO display via LazyArray / presenter
